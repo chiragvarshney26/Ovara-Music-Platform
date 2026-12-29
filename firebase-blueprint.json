@@ -1,0 +1,833 @@
+{
+  "entities": {
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Non-PII listener profile summary owned by a user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "joinedYear": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 4,
+          "pattern": "^[0-9]{4}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "photoURL", "joinedYear", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Isolated private PII document for a user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "plan": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "plan", "updatedAt"]
+    },
+    "CatalogSong": {
+      "title": "CatalogSong",
+      "description": "Verified music catalog entry synced from authorized providers (Jamendo, YouTube Data API v3, iTunes India, Spotify metadata).",
+      "type": "object",
+      "properties": {
+        "songId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "artist": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "singers": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "album": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "duration": {
+          "type": "number"
+        },
+        "durationMs": {
+          "type": "number"
+        },
+        "genre": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "releaseYear": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["jamendo", "youtube", "spotify", "itunes"]
+        },
+        "playbackType": {
+          "type": "string",
+          "enum": ["full", "preview", "unavailable"]
+        },
+        "playbackSource": {
+          "type": "string",
+          "enum": ["jamendo_stream", "youtube_iframe", "preview_only", "unavailable"]
+        },
+        "fullPlaybackAvailable": {
+          "type": "boolean"
+        },
+        "audioUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "youtubeVideoId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "externalUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "songId",
+        "visibility",
+        "title",
+        "artist",
+        "singers",
+        "album",
+        "coverUrl",
+        "duration",
+        "durationMs",
+        "genre",
+        "releaseYear",
+        "language",
+        "provider",
+        "playbackType",
+        "playbackSource",
+        "fullPlaybackAvailable",
+        "audioUrl",
+        "youtubeVideoId",
+        "externalUrl",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CatalogSummary": {
+      "title": "CatalogSummary",
+      "description": "Aggregate summary for the synced Firestore music catalog.",
+      "type": "object",
+      "properties": {
+        "visibility": {
+          "type": "string",
+          "enum": ["public"]
+        },
+        "totalSongs": {
+          "type": "number"
+        },
+        "uniqueArtists": {
+          "type": "number"
+        },
+        "uniqueAlbums": {
+          "type": "number"
+        },
+        "fullLengthCount": {
+          "type": "number"
+        },
+        "previewOnlyCount": {
+          "type": "number"
+        },
+        "unavailableCount": {
+          "type": "number"
+        },
+        "syncedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "visibility",
+        "totalSongs",
+        "uniqueArtists",
+        "uniqueAlbums",
+        "fullLengthCount",
+        "previewOnlyCount",
+        "unavailableCount",
+        "syncedBy",
+        "lastSyncedAt"
+      ]
+    },
+    "LikedSong": {
+      "title": "LikedSong",
+      "description": "A song saved to a user's liked songs subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "songId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "artist": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "album": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "duration": {
+          "type": "number"
+        },
+        "genre": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["jamendo", "youtube", "spotify", "itunes"]
+        },
+        "playbackType": {
+          "type": "string",
+          "enum": ["full", "preview", "unavailable"]
+        },
+        "fullPlaybackAvailable": {
+          "type": "boolean"
+        },
+        "audioUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "youtubeVideoId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "externalUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "songId",
+        "title",
+        "artist",
+        "album",
+        "coverUrl",
+        "duration",
+        "genre",
+        "provider",
+        "playbackType",
+        "fullPlaybackAvailable",
+        "audioUrl",
+        "youtubeVideoId",
+        "externalUrl",
+        "createdAt"
+      ]
+    },
+    "ListeningHistoryItem": {
+      "title": "ListeningHistoryItem",
+      "description": "A song playback event recorded for a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "songId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "artist": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "album": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "duration": {
+          "type": "number"
+        },
+        "genre": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["jamendo", "youtube", "spotify", "itunes"]
+        },
+        "playbackType": {
+          "type": "string",
+          "enum": ["full", "preview", "unavailable"]
+        },
+        "fullPlaybackAvailable": {
+          "type": "boolean"
+        },
+        "audioUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "youtubeVideoId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "externalUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "playedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "songId",
+        "title",
+        "artist",
+        "album",
+        "coverUrl",
+        "duration",
+        "genre",
+        "provider",
+        "playbackType",
+        "fullPlaybackAvailable",
+        "audioUrl",
+        "youtubeVideoId",
+        "externalUrl",
+        "playedAt"
+      ]
+    },
+    "UserPlaylist": {
+      "title": "UserPlaylist",
+      "description": "A custom playlist owned by a user. Tracks live in a nested subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "categoryTag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "trackCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "subtitle",
+        "coverUrl",
+        "categoryTag",
+        "trackCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PlaylistTrack": {
+      "title": "PlaylistTrack",
+      "description": "A single track inside a user playlist subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playlistId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "songId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "artist": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "album": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "duration": {
+          "type": "number"
+        },
+        "genre": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["jamendo", "youtube", "spotify", "itunes"]
+        },
+        "playbackType": {
+          "type": "string",
+          "enum": ["full", "preview", "unavailable"]
+        },
+        "fullPlaybackAvailable": {
+          "type": "boolean"
+        },
+        "audioUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "youtubeVideoId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "externalUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "addedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "playlistId",
+        "songId",
+        "title",
+        "artist",
+        "album",
+        "coverUrl",
+        "duration",
+        "genre",
+        "provider",
+        "playbackType",
+        "fullPlaybackAvailable",
+        "audioUrl",
+        "youtubeVideoId",
+        "externalUrl",
+        "addedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator membership document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "ListeningEvent": {
+      "title": "ListeningEvent",
+      "description": "Genuine session-tracked playback event measuring actual active listening time for OVARA UNFOLDED.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "songId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "artist": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "album": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "listenedSec": {
+          "type": "number"
+        },
+        "completionRatio": {
+          "type": "number"
+        },
+        "genre": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "releaseYear": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "musicDirectors": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "directorCreditVerified": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["meaningful", "completed", "partial", "skipped"]
+        },
+        "skipped": {
+          "type": "boolean"
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "year": {
+          "type": "number"
+        },
+        "monthIndex": {
+          "type": "number"
+        },
+        "weekdayIndex": {
+          "type": "number"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "playedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "eventId",
+        "songId",
+        "title",
+        "artist",
+        "album",
+        "coverUrl",
+        "durationSec",
+        "listenedSec",
+        "completionRatio",
+        "genre",
+        "language",
+        "releaseYear",
+        "musicDirectors",
+        "directorCreditVerified",
+        "outcome",
+        "skipped",
+        "completed",
+        "year",
+        "monthIndex",
+        "weekdayIndex",
+        "timezone",
+        "playedAt",
+        "updatedAt"
+      ]
+    },
+    "UnfoldedRecap": {
+      "title": "UnfoldedRecap",
+      "description": "Cached annual OVARA UNFOLDED storytelling recap summary for a user and calendar year.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "year": {
+          "type": "number"
+        },
+        "yearStr": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 4,
+          "pattern": "^[0-9]{4}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ready", "collecting", "empty"]
+        },
+        "hasOpened": {
+          "type": "boolean"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "isIncompleteHistorical": {
+          "type": "boolean"
+        },
+        "summary": {
+          "type": "object"
+        },
+        "topArtists": {
+          "type": "array"
+        },
+        "topDirectors": {
+          "type": "array"
+        },
+        "topGenres": {
+          "type": "array"
+        },
+        "topLanguages": {
+          "type": "array"
+        },
+        "monthlyMinutes": {
+          "type": "array"
+        },
+        "topSong": {
+          "type": "object"
+        },
+        "personality": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "year",
+        "yearStr",
+        "status",
+        "hasOpened",
+        "timezone",
+        "isIncompleteHistorical",
+        "summary",
+        "topArtists",
+        "topDirectors",
+        "topGenres",
+        "topLanguages",
+        "monthlyMinutes",
+        "topSong",
+        "personality",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Read-only admin registry managed out-of-band in Firebase Console."
+    },
+    "/songs/{songId}": {
+      "schema": { "$ref": "#/entities/CatalogSong" },
+      "description": "Publicly readable verified music catalog metadata synced by admins from authorized APIs."
+    },
+    "/catalogMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/CatalogSummary" },
+      "description": "Aggregate catalog statistics updated atomically during admin sync."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublic" },
+      "description": "Non-PII user listener profile summary."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Isolated private PII (email, plan) accessible only to the owning user or admin."
+    },
+    "/users/{userId}/likedSongs/{songId}": {
+      "schema": { "$ref": "#/entities/LikedSong" },
+      "description": "User-scoped liked tracks subcollection."
+    },
+    "/users/{userId}/listeningHistory/{entryId}": {
+      "schema": { "$ref": "#/entities/ListeningHistoryItem" },
+      "description": "User-scoped recently played history subcollection."
+    },
+    "/users/{userId}/listeningEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/ListeningEvent" },
+      "description": "User-scoped verified session-duration listening events powering OVARA UNFOLDED."
+    },
+    "/users/{userId}/unfoldedRecaps/{yearId}": {
+      "schema": { "$ref": "#/entities/UnfoldedRecap" },
+      "description": "User-scoped cached annual OVARA UNFOLDED recap documents."
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/UserPlaylist" },
+      "description": "User-scoped custom playlists."
+    },
+    "/users/{userId}/playlists/{playlistId}/tracks/{songId}": {
+      "schema": { "$ref": "#/entities/PlaylistTrack" },
+      "description": "Scalable subcollection of tracks inside a user playlist."
+    }
+  }
+}

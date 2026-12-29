@@ -1,0 +1,216 @@
+{
+  "jobs": {
+    "trending": {
+      "name": "trending",
+      "intervalHours": 3,
+      "running": false,
+      "lastRunAt": "2026-12-29T13:50:10.140Z",
+      "lastSuccessfulSyncAt": "2026-12-29T13:50:12.694Z",
+      "nextScheduledAt": "2026-12-29T16:50:12.694Z",
+      "lastStatus": "success",
+      "itemsDiscovered": 127,
+      "itemsUpdated": 127,
+      "errorCount": 0,
+      "lastError": null
+    },
+    "new_releases": {
+      "name": "new_releases",
+      "intervalHours": 24,
+      "running": false,
+      "lastRunAt": "2026-12-29T09:38:13.772Z",
+      "lastSuccessfulSyncAt": "2026-12-29T09:40:30.404Z",
+      "nextScheduledAt": "2026-12-29T15:40:30.404Z",
+      "lastStatus": "partial",
+      "itemsDiscovered": 280,
+      "itemsUpdated": 280,
+      "errorCount": 0,
+      "lastError": "fetch failed"
+    },
+    "catalog_expansion": {
+      "name": "catalog_expansion",
+      "intervalHours": 24,
+      "running": false,
+      "lastRunAt": "2026-12-29T09:38:30.096Z",
+      "lastSuccessfulSyncAt": "2026-12-29T09:41:51.429Z",
+      "nextScheduledAt": "2026-12-30T09:41:51.429Z",
+      "lastStatus": "success",
+      "itemsDiscovered": 319,
+      "itemsUpdated": 423,
+      "errorCount": 0,
+      "lastError": null
+    },
+    "artwork_repair": {
+      "name": "artwork_repair",
+      "intervalHours": 12,
+      "running": false,
+      "lastRunAt": "2026-12-29T09:38:30.079Z",
+      "lastSuccessfulSyncAt": "2026-12-29T09:42:25.224Z",
+      "nextScheduledAt": "2026-12-29T21:42:25.224Z",
+      "lastStatus": "success",
+      "itemsDiscovered": 27,
+      "itemsUpdated": 26,
+      "errorCount": 0,
+      "lastError": null
+    }
+  },
+  "lastSuccessfulSyncAt": "2026-12-29T13:50:12.694Z",
+  "recentLogs": [
+    {
+      "id": "trending:1798552212694",
+      "jobName": "trending",
+      "triggerSource": "warmup",
+      "status": "success",
+      "startedAt": "2026-12-29T13:50:10.140Z",
+      "completedAt": "2026-12-29T13:50:12.694Z",
+      "durationMs": 2554,
+      "itemsDiscovered": 127,
+      "itemsUpdated": 127
+    },
+    {
+      "id": "artwork_repair:1798537345224",
+      "jobName": "artwork_repair",
+      "triggerSource": "warmup",
+      "status": "success",
+      "startedAt": "2026-12-29T09:38:30.079Z",
+      "completedAt": "2026-12-29T09:42:25.224Z",
+      "durationMs": 235145,
+      "itemsDiscovered": 27,
+      "itemsUpdated": 26
+    },
+    {
+      "id": "catalog_expansion:1798537311429",
+      "jobName": "catalog_expansion",
+      "triggerSource": "warmup",
+      "status": "success",
+      "startedAt": "2026-12-29T09:38:30.096Z",
+      "completedAt": "2026-12-29T09:41:51.429Z",
+      "durationMs": 201333,
+      "itemsDiscovered": 319,
+      "itemsUpdated": 423
+    },
+    {
+      "id": "new_releases:1798537230404",
+      "jobName": "new_releases",
+      "triggerSource": "warmup",
+      "status": "partial",
+      "startedAt": "2026-12-29T09:38:13.772Z",
+      "completedAt": "2026-12-29T09:40:30.404Z",
+      "durationMs": 136632,
+      "itemsDiscovered": 280,
+      "itemsUpdated": 280,
+      "errorMessage": "fetch failed"
+    },
+    {
+      "id": "trending:1798537092736",
+      "jobName": "trending",
+      "triggerSource": "warmup",
+      "status": "success",
+      "startedAt": "2026-12-29T09:38:10.273Z",
+      "completedAt": "2026-12-29T09:38:12.736Z",
+      "durationMs": 2463,
+      "itemsDiscovered": 125,
+      "itemsUpdated": 125
+    },
+    {
+      "id": "artwork_repair:1798265489948",
+      "jobName": "artwork_repair",
+      "triggerSource": "cron",
+      "status": "success",
+      "startedAt": "2026-12-26T06:11:23.676Z",
+      "completedAt": "2026-12-26T06:11:29.948Z",
+      "durationMs": 6272,
+      "itemsDiscovered": 6,
+      "itemsUpdated": 6
+    },
+    {
+      "id": "artwork_repair:1798265418045",
+      "jobName": "artwork_repair",
+      "triggerSource": "warmup",
+      "status": "success",
+      "startedAt": "2026-12-26T06:08:34.747Z",
+      "completedAt": "2026-12-26T06:10:18.045Z",
+      "durationMs": 103298,
+      "itemsDiscovered": 27,
+      "itemsUpdated": 31
+    },
+    {
+      "id": "new_releases:1798265397476",
+      "jobName": "new_releases",
+      "triggerSource": "warmup",
+      "status": "partial",
+      "startedAt": "2026-12-26T06:08:22.650Z",
+      "completedAt": "2026-12-26T06:09:57.476Z",
+      "durationMs": 94826,
+      "itemsDiscovered": 280,
+      "itemsUpdated": 280,
+      "errorMessage": "fetch failed"
+    },
+    {
+      "id": "trending:1798265301313",
+      "jobName": "trending",
+      "triggerSource": "warmup",
+      "status": "success",
+      "startedAt": "2026-12-26T06:08:19.150Z",
+      "completedAt": "2026-12-26T06:08:21.313Z",
+      "durationMs": 2163,
+      "itemsDiscovered": 87,
+      "itemsUpdated": 87
+    },
+    {
+      "id": "catalog_expansion:1798206583900",
+      "jobName": "catalog_expansion",
+      "triggerSource": "warmup",
+      "status": "success",
+      "startedAt": "2026-12-25T13:48:23.302Z",
+      "completedAt": "2026-12-25T13:49:43.900Z",
+      "durationMs": 80598,
+      "itemsDiscovered": 400,
+      "itemsUpdated": 5
+    },
+    {
+      "id": "new_releases:1798206581752",
+      "jobName": "new_releases",
+      "triggerSource": "warmup",
+      "status": "partial",
+      "startedAt": "2026-12-25T13:48:12.430Z",
+      "completedAt": "2026-12-25T13:49:41.752Z",
+      "durationMs": 89322,
+      "itemsDiscovered": 280,
+      "itemsUpdated": 280,
+      "errorMessage": "fetch failed"
+    },
+    {
+      "id": "artwork_repair:1798205570610",
+      "jobName": "artwork_repair",
+      "triggerSource": "cron",
+      "status": "success",
+      "startedAt": "2026-12-25T13:32:49.633Z",
+      "completedAt": "2026-12-25T13:32:50.610Z",
+      "durationMs": 977,
+      "itemsDiscovered": 3,
+      "itemsUpdated": 6
+    },
+    {
+      "id": "trending:1798205501860",
+      "jobName": "trending",
+      "triggerSource": "warmup",
+      "status": "success",
+      "startedAt": "2026-12-25T13:31:39.862Z",
+      "completedAt": "2026-12-25T13:31:41.860Z",
+      "durationMs": 1998,
+      "itemsDiscovered": 129,
+      "itemsUpdated": 129
+    },
+    {
+      "id": "artwork_repair:1798205472009",
+      "jobName": "artwork_repair",
+      "triggerSource": "cron",
+      "status": "success",
+      "startedAt": "2026-12-25T13:31:10.224Z",
+      "completedAt": "2026-12-25T13:31:12.009Z",
+      "durationMs": 1785,
+      "itemsDiscovered": 3,
+      "itemsUpdated": 6
+    }
+  ]
+}

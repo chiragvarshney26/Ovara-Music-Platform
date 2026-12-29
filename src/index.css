@@ -1,0 +1,367 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Centralized OVARA Semantic Theme Tokens */
+:root,
+html.dark {
+  --ovara-bg: #080808;
+  --ovara-bg-secondary: #111111;
+  --ovara-card: #171717;
+  --ovara-card-hover: #1E1E1E;
+  --ovara-input: #171717;
+  --ovara-text: #FFFFFF;
+  --ovara-text-secondary: #A0A0A0;
+  --ovara-text-tertiary: #737373;
+  --ovara-border: rgba(255, 255, 255, 0.10);
+  --ovara-border-subtle: rgba(255, 255, 255, 0.06);
+  --ovara-hover: rgba(255, 255, 255, 0.06);
+  --ovara-hover-strong: rgba(255, 255, 255, 0.12);
+  --ovara-accent: #FF1738;
+  --ovara-accent-deep: #D91028;
+  --ovara-track-bg: rgba(255, 255, 255, 0.16);
+  --ovara-scrollbar: rgba(255, 255, 255, 0.14);
+  --ovara-shimmer: rgba(255, 255, 255, 0.06);
+  --ovara-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --ovara-shadow-soft: 0 4px 16px rgba(0, 0, 0, 0.30);
+  --ovara-player-bg: rgba(14, 14, 14, 0.94);
+  --ovara-overlay: rgba(0, 0, 0, 0.72);
+  --ovara-thumb: #FFFFFF;
+  --ovara-thumb-shadow: 0 0 10px rgba(255, 23, 56, 0.45);
+  color-scheme: dark;
+}
+
+html.light {
+  --ovara-bg: #F5F5F5;
+  --ovara-bg-secondary: #FFFFFF;
+  --ovara-card: #FFFFFF;
+  --ovara-card-hover: #F0F0F0;
+  --ovara-input: #F2F2F2;
+  --ovara-text: #111111;
+  --ovara-text-secondary: #666666;
+  --ovara-text-tertiary: #7A7A7A;
+  --ovara-border: rgba(0, 0, 0, 0.09);
+  --ovara-border-subtle: rgba(0, 0, 0, 0.06);
+  --ovara-hover: rgba(0, 0, 0, 0.045);
+  --ovara-hover-strong: rgba(0, 0, 0, 0.09);
+  --ovara-accent: #FF1738;
+  --ovara-accent-deep: #D91028;
+  --ovara-track-bg: rgba(0, 0, 0, 0.12);
+  --ovara-scrollbar: rgba(0, 0, 0, 0.18);
+  --ovara-shimmer: rgba(0, 0, 0, 0.055);
+  --ovara-shadow: 0 10px 28px rgba(0, 0, 0, 0.07);
+  --ovara-shadow-soft: 0 2px 10px rgba(0, 0, 0, 0.05);
+  --ovara-player-bg: rgba(255, 255, 255, 0.94);
+  --ovara-overlay: rgba(17, 17, 17, 0.42);
+  --ovara-thumb: #111111;
+  --ovara-thumb-shadow: 0 2px 8px rgba(255, 23, 56, 0.30);
+  color-scheme: light;
+}
+
+@theme {
+  --color-ovara-bg: var(--ovara-bg);
+  --color-ovara-surface: var(--ovara-bg-secondary);
+  --color-ovara-card: var(--ovara-card);
+  --color-ovara-card-hover: var(--ovara-card-hover);
+  --color-ovara-input: var(--ovara-input);
+  --color-ovara-accent: #FF1738;
+  --color-ovara-accent-deep: #D91028;
+  --color-ovara-text: var(--ovara-text);
+  --color-ovara-muted: var(--ovara-text-secondary);
+  --color-ovara-subtle: var(--ovara-text-tertiary);
+  --color-ovara-border: var(--ovara-border);
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-brand: "League Spartan", ui-sans-serif, system-ui, sans-serif;
+}
+
+@layer base {
+  html {
+    background-color: var(--ovara-bg);
+    color: var(--ovara-text);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: var(--ovara-bg);
+    color: var(--ovara-text);
+    overflow-x: hidden;
+    letter-spacing: 0.01em;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-brand {
+    font-family: var(--font-brand);
+  }
+
+  button, a, input, textarea, select {
+    outline-color: #FF1738;
+  }
+}
+
+/* Lightweight scoped transition strictly during interactive theme switching */
+html.theme-transitioning,
+html.theme-transitioning body,
+html.theme-transitioning header,
+html.theme-transitioning nav,
+html.theme-transitioning aside,
+html.theme-transitioning main,
+html.theme-transitioning section,
+html.theme-transitioning article,
+html.theme-transitioning button,
+html.theme-transitioning a,
+html.theme-transitioning input,
+html.theme-transitioning select,
+html.theme-transitioning textarea,
+html.theme-transitioning .ovara-surface-transition {
+  transition-property: background-color, border-color, color, box-shadow;
+  transition-duration: 240ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Theme-aware scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ovara-scrollbar);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 23, 56, 0.65);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Custom audio seek/volume range slider */
+input[type="range"].ovara-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].ovara-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+}
+
+input[type="range"].ovara-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: var(--ovara-thumb);
+  margin-top: -4px;
+  box-shadow: var(--ovara-thumb-shadow);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].ovara-range:hover::-webkit-slider-thumb,
+input[type="range"].ovara-range:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.22);
+  background: #FF1738;
+  box-shadow: 0 0 12px rgba(255, 23, 56, 0.65);
+}
+
+input[type="range"].ovara-range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: none;
+  border-radius: 9999px;
+  background: var(--ovara-thumb);
+  box-shadow: var(--ovara-thumb-shadow);
+}
+
+@keyframes ovara-bar {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+
+.animate-ovara-bar {
+  animation: ovara-bar 0.9s ease-in-out infinite;
+  transform-origin: bottom;
+}
+
+@keyframes ovara-pill-pulse {
+  0%, 100% {
+    transform: scaleY(0.55);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.animate-ovara-pill {
+  animation: ovara-pill-pulse 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  transform-origin: center;
+}
+
+@keyframes ovara-wave-drift {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.animate-ovara-wave {
+  animation: ovara-wave-drift 18s linear infinite;
+  will-change: transform;
+}
+
+.animate-ovara-wave-slow {
+  animation: ovara-wave-drift 28s linear infinite reverse;
+  will-change: transform;
+}
+
+@keyframes ovara-particle-rise {
+  0% {
+    transform: translate3d(0, 14px, 0) scale(0.8);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.7;
+  }
+  80% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate3d(0, -110px, 0) scale(1.05);
+    opacity: 0;
+  }
+}
+
+.animate-ovara-particle {
+  animation: ovara-particle-rise 9s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes ovara-crimson-breathe {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 0.85;
+  }
+}
+
+.animate-ovara-breathe {
+  animation: ovara-crimson-breathe 7s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes ovara-shimmer-slide {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+.ovara-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.ovara-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--ovara-shimmer) 50%,
+    transparent 100%
+  );
+  animation: ovara-shimmer-slide 1.5s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Subtle GPU-composited 3D depth for Home discovery surfaces */
+.ovara-perspective {
+  perspective: 1100px;
+}
+
+.ovara-tilt-card {
+  transform: perspective(1000px) rotateX(0deg) rotateY(0deg) translateZ(0);
+  transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 280ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+@media (hover: hover) {
+  .ovara-tilt-card:hover {
+    transform: perspective(1000px) rotateX(2.5deg) rotateY(-2.5deg) translateY(-4px) translateZ(6px);
+  }
+}
+
+@keyframes ovara-unfolded-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-ovara-unfolded-enter {
+  animation: ovara-unfolded-enter 480ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.theme-transitioning,
+  html.theme-transitioning * {
+    transition-duration: 0ms !important;
+  }
+  .animate-ovara-bar,
+  .animate-ovara-pill {
+    animation: none;
+    transform: scaleY(0.75);
+  }
+  .animate-ovara-wave,
+  .animate-ovara-wave-slow,
+  .animate-ovara-particle,
+  .animate-ovara-breathe,
+  .animate-ovara-unfolded-enter,
+  .ovara-shimmer::after {
+    animation: none !important;
+  }
+  .ovara-tilt-card,
+  .ovara-tilt-card:hover {
+    transform: none !important;
+    transition: none !important;
+  }
+  * {
+    scroll-behavior: auto !important;
+  }
+}

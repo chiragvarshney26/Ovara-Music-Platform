@@ -1,0 +1,6 @@
+{
+  "name": "OVARA",
+  "description": "Premium AI music streaming platform with intelligent DJ mixing, curated playlists, and seamless audio playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

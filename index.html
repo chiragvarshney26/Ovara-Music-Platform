@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#080808" />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem("ovara_settings");
+          var parsed = raw ? JSON.parse(raw) : null;
+          var theme = parsed && parsed.theme === "light" ? "light" : "dark";
+          var root = document.documentElement;
+          root.classList.remove("dark", "light");
+          root.classList.add(theme);
+          root.setAttribute("data-theme", theme);
+          root.style.colorScheme = theme;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", theme === "light" ? "#F5F5F5" : "#080808");
+        } catch (e) {
+          document.documentElement.classList.add("dark");
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      })();
+    </script>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/assets/aistudio/ovara_emblem_new.png" />
+    <title>OVARA — AI Music Streaming</title>
+    <meta name="description" content="Premium AI music streaming platform with intelligent DJ mixing, curated playlists, and seamless audio playback." />
+    <meta property="og:title" content="OVARA — AI Music Streaming" />
+    <meta property="og:description" content="Premium AI music streaming platform with intelligent DJ mixing, curated playlists, and seamless audio playback." />
+    <meta property="og:image" content="/assets/aistudio/ovara_emblem_new.png" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="dns-prefetch" href="https://is1-ssl.mzstatic.com" />
+    <link rel="dns-prefetch" href="https://i.ytimg.com" />
+    <link rel="dns-prefetch" href="https://upload.wikimedia.org" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=League+Spartan:wght@700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[var(--ovara-bg)] text-[var(--ovara-text)] antialiased selection:bg-[#FF1738]/25 selection:text-[var(--ovara-text)]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
