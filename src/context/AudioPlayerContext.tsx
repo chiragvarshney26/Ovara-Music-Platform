@@ -235,7 +235,14 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const activeEngineRef = useRef<ActiveEngine>("none");
   const lastPersistTsRef = useRef(0);
 
-  const { recordPlayed, recordListeningSessionEvent, createPlaylist, recentlyPlayed } = useLibrary();
+  const {
+    recordPlayed,
+    recordListeningSessionEvent,
+    addListenedSeconds,
+    flushListenedToCloud,
+    createPlaylist,
+    recentlyPlayed,
+  } = useLibrary();
   const { showToast } = useToast();
 
   interface ActiveListeningSession {
@@ -252,8 +259,19 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     hasLoggedAnything: boolean;
   }
 
+  interface PlaybackPositionTracker {
+    trackId: string;
+    lastPosSec: number;
+    lastAdvanceWallMs: number;
+    active: boolean;
+  }
+
   const activeSessionRef = useRef<ActiveListeningSession | null>(null);
   const sessionTrackCountRef = useRef<Map<string, number>>(new Map());
+  const posTrackerRef = useRef<PlaybackPositionTracker | null>(null);
+  const pendingListenedBufferRef = useRef(0);
+  const lastLibraryFlushMsRef = useRef(0);
+  const playbackStatusRef = useRef<PlaybackStatus>("idle");
   const sessionTrackCountSig = sessionTrackCountRef.current;
   void sessionTrackCountSig;
 
@@ -266,6 +284,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>("idle");
+  playbackStatusRef.current = playbackStatus;
   const [activeEngine, setActiveEngineState] = useState<ActiveEngine>("none");
   const failedYoutubeIdsRef = useRef<Map<string, Set<string>>>(new Map());
   const failedAudioUrlsRef = useRef<Map<string, Set<string>>>(new Map());
@@ -375,17 +394,132 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     });
   }, []);
 
-  const commitActiveSessionElapsed = useCallback((nowMs = Date.now()) => {
-    const sess = activeSessionRef.current;
-    if (!sess || sess.lastActiveMs === null) return;
-    const rawDeltaSec = Math.max(0, (nowMs - sess.lastActiveMs) / 1000);
-    // Sanity bound against sleep/hibernation spikes while allowing real background playback
-    const maxAllowed = sess.song.duration > 0 ? Math.max(sess.song.duration * 1.25, 900) : 1800;
-    if (rawDeltaSec > 0 && rawDeltaSec <= maxAllowed) {
-      sess.activeSec += rawDeltaSec;
+  const getLiveTrackPositionSec = useCallback((): number => {
+    if (activeEngineRef.current === "youtube") {
+      const t = youtubePlayerAdapter.getCurrentTime();
+      return Number.isFinite(t) && t >= 0 ? t : stateRef.current.currentTime;
     }
-    sess.lastActiveMs = nowMs;
+    if (activeEngineRef.current === "html5") {
+      const audio = usingFallbackAudioRef.current ? directAudioRef.current : audioRef.current;
+      if (audio && Number.isFinite(audio.currentTime) && audio.currentTime >= 0) {
+        return audio.currentTime;
+      }
+    }
+    return Number.isFinite(stateRef.current.currentTime) && stateRef.current.currentTime >= 0
+      ? stateRef.current.currentTime
+      : 0;
   }, []);
+
+  interface SampleProgressOptions {
+    allowCommit?: boolean;
+    flushLibrary?: boolean;
+    flushCloud?: boolean;
+    overridePos?: number;
+    resetToPos?: number;
+    nextActive?: boolean;
+  }
+
+  const samplePlaybackProgress = useCallback(
+    (opts: SampleProgressOptions = {}) => {
+      const nowMs = Date.now();
+      const activeSong =
+        stateRef.current.queue[stateRef.current.currentIndex] ?? activeSessionRef.current?.song;
+      const trackId = activeSong?.id ?? posTrackerRef.current?.trackId ?? "";
+      const livePos =
+        typeof opts.overridePos === "number" && Number.isFinite(opts.overridePos)
+          ? Math.max(0, opts.overridePos)
+          : getLiveTrackPositionSec();
+
+      const tracker = posTrackerRef.current;
+      let countedSec = 0;
+
+      if (
+        opts.allowCommit &&
+        tracker &&
+        tracker.active &&
+        (!trackId || tracker.trackId === trackId) &&
+        !isSeekingRef.current
+      ) {
+        const deltaPos = livePos - tracker.lastPosSec;
+        const deltaWall = Math.max(0, (nowMs - tracker.lastAdvanceWallMs) / 1000);
+        const activeAudio =
+          activeEngineRef.current === "html5"
+            ? usingFallbackAudioRef.current
+              ? directAudioRef.current
+              : audioRef.current
+            : null;
+        const rawRate = activeAudio?.playbackRate ?? 1;
+        const rate = Number.isFinite(rawRate) && rawRate > 0.25 && rawRate <= 4 ? rawRate : 1;
+
+        if (deltaPos > 0.001) {
+          // Reject seek jumps that exceed elapsed wall time scaled by playback rate
+          const maxNaturalDelta = deltaWall * rate + 1.5;
+          if (deltaPos <= maxNaturalDelta) {
+            countedSec = Math.min(deltaPos, deltaWall * rate + 0.5);
+          }
+          tracker.lastPosSec = livePos;
+          tracker.lastAdvanceWallMs = nowMs;
+        } else if (deltaPos < -0.001) {
+          // Backward seek or loop restart: do not count skipped/repeated jump as wall duration
+          tracker.lastPosSec = livePos;
+          tracker.lastAdvanceWallMs = nowMs;
+        } else if (deltaWall > 2.5) {
+          // Playback stalled / buffered / browser suspended without advancing position: discard stalled wall interval
+          tracker.lastAdvanceWallMs = nowMs;
+        }
+      }
+
+      if (countedSec > 0) {
+        pendingListenedBufferRef.current += countedSec;
+        if (activeSessionRef.current && (!trackId || activeSessionRef.current.song.id === trackId)) {
+          activeSessionRef.current.activeSec += countedSec;
+          activeSessionRef.current.lastActiveMs = opts.nextActive === false ? null : nowMs;
+        }
+      }
+
+      const anchorPos =
+        typeof opts.resetToPos === "number" && Number.isFinite(opts.resetToPos)
+          ? Math.max(0, opts.resetToPos)
+          : livePos;
+
+      if (!posTrackerRef.current || (trackId && posTrackerRef.current.trackId !== trackId)) {
+        if (trackId) {
+          posTrackerRef.current = {
+            trackId,
+            lastPosSec: anchorPos,
+            lastAdvanceWallMs: nowMs,
+            active: typeof opts.nextActive === "boolean" ? opts.nextActive : false,
+          };
+        }
+      } else {
+        if (typeof opts.resetToPos === "number" && Number.isFinite(opts.resetToPos)) {
+          posTrackerRef.current.lastPosSec = anchorPos;
+          posTrackerRef.current.lastAdvanceWallMs = nowMs;
+        }
+        if (typeof opts.nextActive === "boolean") {
+          posTrackerRef.current.active = opts.nextActive;
+          if (opts.nextActive) {
+            posTrackerRef.current.lastPosSec = anchorPos;
+            posTrackerRef.current.lastAdvanceWallMs = nowMs;
+          }
+        }
+      }
+
+      const wholeSec = Math.floor(pendingListenedBufferRef.current);
+      const shouldFlushLibrary =
+        wholeSec > 0 &&
+        (Boolean(opts.flushLibrary) || Boolean(opts.flushCloud) || wholeSec >= 1);
+
+      if (shouldFlushLibrary) {
+        pendingListenedBufferRef.current -= wholeSec;
+        lastLibraryFlushMsRef.current = nowMs;
+        addListenedSeconds(wholeSec, Boolean(opts.flushCloud));
+      } else if (opts.flushCloud) {
+        void flushListenedToCloud();
+      }
+    },
+    [addListenedSeconds, flushListenedToCloud, getLiveTrackPositionSec]
+  );
 
   const buildSessionEventRecord = useCallback((sess: ActiveListeningSession): ListeningEventRecord => {
     const roundedSec = Math.max(0, Math.round(sess.activeSec));
@@ -439,12 +573,18 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     (keepClockRunning = false, markEnded = false) => {
       const sess = activeSessionRef.current;
       if (!sess) return;
-      const nowMs = Date.now();
-      if (sess.lastActiveMs !== null) {
-        commitActiveSessionElapsed(nowMs);
-        if (!keepClockRunning) {
-          sess.lastActiveMs = null;
-        }
+      if (posTrackerRef.current?.active) {
+        samplePlaybackProgress({
+          allowCommit: true,
+          flushLibrary: true,
+          flushCloud: !keepClockRunning,
+          nextActive: keepClockRunning,
+        });
+      } else if (!keepClockRunning) {
+        void flushListenedToCloud();
+      }
+      if (!keepClockRunning) {
+        sess.lastActiveMs = null;
       }
       if (markEnded) {
         sess.endedNormally = true;
@@ -468,7 +608,12 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       sess.hasLoggedAnything = true;
       recordListeningSessionEvent(record);
     },
-    [buildSessionEventRecord, commitActiveSessionElapsed, recordListeningSessionEvent]
+    [
+      buildSessionEventRecord,
+      flushListenedToCloud,
+      recordListeningSessionEvent,
+      samplePlaybackProgress,
+    ]
   );
 
   const startNewListeningSession = useCallback((song: Song) => {
@@ -493,27 +638,45 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     };
   }, []);
 
-  // Track exact active listening state transitions (start/stop clock strictly on actual playing state)
+  // Track exact active listening state transitions (start/stop position tracker strictly on genuine playback)
   useEffect(() => {
     const sess = activeSessionRef.current;
-    if (!sess) return;
-    const trulyPlaying = isPlaying && !isBuffering && playbackStatus === "playing";
-    if (trulyPlaying) {
-      if (sess.lastActiveMs === null) {
-        sess.lastActiveMs = Date.now();
-      }
-    } else if (sess.lastActiveMs !== null) {
-      commitActiveSessionElapsed(Date.now());
-      sess.lastActiveMs = null;
+    const trulyPlaying =
+      isPlaying &&
+      !isBuffering &&
+      playbackStatus === "playing" &&
+      !isPauseFadingRef.current &&
+      !isSeekingRef.current;
+    samplePlaybackProgress({
+      allowCommit: Boolean(posTrackerRef.current?.active),
+      flushLibrary: !trulyPlaying,
+      flushCloud: !trulyPlaying,
+      nextActive: trulyPlaying,
+    });
+    if (sess) {
+      sess.lastActiveMs = trulyPlaying ? Date.now() : null;
     }
-  }, [commitActiveSessionElapsed, isBuffering, isPlaying, playbackStatus]);
+  }, [isBuffering, isPlaying, playbackStatus, samplePlaybackProgress]);
 
-  // Periodic heartbeat while active playback runs + pagehide/visibilitychange persistence
+  // Periodic heartbeat while genuine playback runs + pagehide/visibilitychange persistence
   useEffect(() => {
     const heartbeat = window.setInterval(() => {
+      const trulyPlaying =
+        stateRef.current.isPlaying &&
+        !stateRef.current.isBuffering &&
+        playbackStatusRef.current === "playing" &&
+        !isPauseFadingRef.current &&
+        !isSeekingRef.current;
+      if (!trulyPlaying) return;
+
+      samplePlaybackProgress({
+        allowCommit: true,
+        flushLibrary: true,
+        nextActive: true,
+      });
+
       const sess = activeSessionRef.current;
-      if (!sess || sess.lastActiveMs === null) return;
-      commitActiveSessionElapsed(Date.now());
+      if (!sess) return;
       if (typeof document !== "undefined" && document.hidden) {
         sess.playedInBackground = true;
       }
@@ -524,7 +687,10 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         listenedSec: Math.round(sess.activeSec),
         endedNormally: sess.endedNormally,
       });
-      if ((evalRes.meaningful && !sess.hasFlushedMeaningful) || (sess.hasFlushedMeaningful && Math.round(sess.activeSec) % 30 === 0)) {
+      if (
+        (evalRes.meaningful && !sess.hasFlushedMeaningful) ||
+        (sess.hasFlushedMeaningful && Math.round(sess.activeSec) % 30 === 0)
+      ) {
         flushActiveListeningSession(true, false);
       }
     }, 1000);
@@ -532,13 +698,24 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     const handleVisibilityOrExit = () => {
       if (typeof document !== "undefined" && document.hidden) {
         const sess = activeSessionRef.current;
-        if (sess && sess.lastActiveMs !== null) {
+        if (sess && posTrackerRef.current?.active) {
           sess.playedInBackground = true;
         }
+        samplePlaybackProgress({
+          allowCommit: Boolean(posTrackerRef.current?.active),
+          flushLibrary: true,
+          flushCloud: true,
+        });
         flushActiveListeningSession(true, false);
       }
     };
     const handlePageHide = () => {
+      samplePlaybackProgress({
+        allowCommit: Boolean(posTrackerRef.current?.active),
+        flushLibrary: true,
+        flushCloud: true,
+        nextActive: false,
+      });
       flushActiveListeningSession(false, false);
     };
 
@@ -549,7 +726,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       document.removeEventListener("visibilitychange", handleVisibilityOrExit);
       window.removeEventListener("pagehide", handlePageHide);
     };
-  }, [commitActiveSessionElapsed, flushActiveListeningSession]);
+  }, [flushActiveListeningSession, samplePlaybackProgress]);
 
   const subscribePlaybackClock = useCallback((listener: (ev: PlaybackClockEvent) => void) => {
     playbackClockListenersRef.current.add(listener);
@@ -878,6 +1055,12 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     const audio = getActiveHtml5Audio();
 
     if (engine === "none") return;
+    samplePlaybackProgress({
+      allowCommit: true,
+      flushLibrary: true,
+      flushCloud: true,
+      nextActive: false,
+    });
     if (engine === "html5" && (!audio || audio.paused)) {
       clearPauseFade(true);
       setIsPlaying(false);
@@ -961,7 +1144,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         }
       }
     }, 32);
-  }, [clearPauseFade, clearResumeFade, getActiveHtml5Audio]);
+  }, [clearPauseFade, clearResumeFade, getActiveHtml5Audio, samplePlaybackProgress]);
 
   const stopAllEngines = useCallback(() => {
     if (fadeTimerRef.current) {
@@ -1351,7 +1534,14 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       const song = list[idx];
       if (!song) return;
 
+      samplePlaybackProgress({
+        allowCommit: true,
+        flushLibrary: true,
+        flushCloud: true,
+        nextActive: false,
+      });
       flushActiveListeningSession(false, false);
+      posTrackerRef.current = null;
       startNewListeningSession(song);
 
       const reqId = ++playRequestIdRef.current;
@@ -1439,6 +1629,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     [
       applyResolvedPlayback,
       flushActiveListeningSession,
+      samplePlaybackProgress,
       setActiveEngine,
       showToast,
       startHtml5FullStream,
@@ -1478,6 +1669,18 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         clearResumeFade();
         clearPauseFade(true);
         const repeatStart = getEntryStartSec(q[idx]);
+        samplePlaybackProgress({
+          allowCommit: true,
+          flushLibrary: true,
+          flushCloud: true,
+        });
+        flushActiveListeningSession(false, true);
+        startNewListeningSession(q[idx]);
+        samplePlaybackProgress({
+          allowCommit: false,
+          resetToPos: repeatStart,
+          nextActive: true,
+        });
         if (activeEngineRef.current === "youtube") {
           youtubePlayerAdapter.seekTo(repeatStart);
           youtubePlayerAdapter.play();
@@ -1508,7 +1711,14 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       } else if (repeat === "all") {
         void loadAndPlayIndex(q, 0, getEntryStartSec(q[0]));
       } else if (!forceAdvance) {
+        samplePlaybackProgress({
+          allowCommit: true,
+          flushLibrary: true,
+          flushCloud: true,
+          nextActive: false,
+        });
         setIsPlaying(false);
+        setPlaybackStatus("paused");
         if (activeEngineRef.current === "youtube") {
           youtubePlayerAdapter.pause();
           youtubePlayerAdapter.seekTo(0);
@@ -1519,10 +1729,23 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
             audio.currentTime = 0;
           }
         }
+        samplePlaybackProgress({
+          allowCommit: false,
+          resetToPos: 0,
+          nextActive: false,
+        });
         setCurrentTime(0);
       }
     },
-    [clearPauseFade, clearResumeFade, getActiveHtml5Audio, loadAndPlayIndex]
+    [
+      clearPauseFade,
+      clearResumeFade,
+      flushActiveListeningSession,
+      getActiveHtml5Audio,
+      loadAndPlayIndex,
+      samplePlaybackProgress,
+      startNewListeningSession,
+    ]
   );
 
   const prevTrack = useCallback(
@@ -1534,6 +1757,12 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           : getActiveHtml5Audio()?.currentTime ?? stateRef.current.currentTime;
 
       if (!forcePrev && currTime > 3) {
+        samplePlaybackProgress({
+          allowCommit: true,
+          flushLibrary: true,
+          overridePos: currTime,
+          resetToPos: 0,
+        });
         if (activeEngineRef.current === "youtube") {
           youtubePlayerAdapter.seekTo(0);
         } else {
@@ -1553,7 +1782,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         }
       }
     },
-    [getActiveHtml5Audio, loadAndPlayIndex]
+    [getActiveHtml5Audio, loadAndPlayIndex, samplePlaybackProgress]
   );
 
   // Attach persistent HTML5 Audio elements + official YouTube IFrame Player Adapter once
@@ -1573,6 +1802,14 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           const el = isFallbackEl ? directAudio : corsAudio;
           const t = el.currentTime || 0;
           setCurrentTime(t);
+          if (
+            !isSeekingRef.current &&
+            !isPauseFadingRef.current &&
+            playbackStatusRef.current === "playing" &&
+            !el.paused
+          ) {
+            samplePlaybackProgress({ allowCommit: true, overridePos: t });
+          }
           emitPlaybackClock("timeupdate", t);
         }
       },
@@ -1581,6 +1818,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           const el = isFallbackEl ? directAudio : corsAudio;
           isSeekingRef.current = true;
           const t = el.currentTime || 0;
+          samplePlaybackProgress({ allowCommit: false, resetToPos: t, nextActive: false });
           setCurrentTime(t);
           emitPlaybackClock("seeking", t);
         }
@@ -1590,6 +1828,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           const el = isFallbackEl ? directAudio : corsAudio;
           isSeekingRef.current = false;
           const t = el.currentTime || 0;
+          samplePlaybackProgress({
+            allowCommit: false,
+            resetToPos: t,
+            nextActive: !el.paused && playbackStatusRef.current === "playing" && !isPauseFadingRef.current,
+          });
           setCurrentTime(t);
           emitPlaybackClock("seeked", t);
         }
@@ -1605,6 +1848,12 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       handleWaiting: () => {
         if (activeEngineRef.current === "html5" && usingFallbackAudioRef.current === isFallbackEl) {
           const el = isFallbackEl ? directAudio : corsAudio;
+          samplePlaybackProgress({
+            allowCommit: true,
+            flushLibrary: true,
+            overridePos: el.currentTime || 0,
+            nextActive: false,
+          });
           setIsBuffering(true);
           emitPlaybackClock("waiting", el.currentTime || 0);
         }
@@ -1612,13 +1861,16 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       handlePlaying: () => {
         if (activeEngineRef.current === "html5" && usingFallbackAudioRef.current === isFallbackEl) {
           const el = isFallbackEl ? directAudio : corsAudio;
+          const t = el.currentTime || 0;
           isSeekingRef.current = false;
           setIsBuffering(false);
           if (!isPauseFadingRef.current) {
             setIsPlaying(true);
             setPlaybackStatus("playing");
+            playbackStatusRef.current = "playing";
+            samplePlaybackProgress({ allowCommit: false, resetToPos: t, nextActive: true });
           }
-          emitPlaybackClock("playing", el.currentTime || 0);
+          emitPlaybackClock("playing", t);
         }
       },
       handleCanPlay: () => {
@@ -1629,29 +1881,49 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       handlePlay: () => {
         if (activeEngineRef.current === "html5" && usingFallbackAudioRef.current === isFallbackEl) {
           const el = isFallbackEl ? directAudio : corsAudio;
+          const t = el.currentTime || 0;
           if (!isPauseFadingRef.current) {
             setIsPlaying(true);
             setPlaybackStatus("playing");
+            playbackStatusRef.current = "playing";
+            samplePlaybackProgress({ allowCommit: false, resetToPos: t, nextActive: true });
           }
           setIsBuffering(false);
-          emitPlaybackClock("play", el.currentTime || 0);
+          emitPlaybackClock("play", t);
         }
       },
       handlePause: () => {
         if (activeEngineRef.current === "html5" && usingFallbackAudioRef.current === isFallbackEl) {
           const el = isFallbackEl ? directAudio : corsAudio;
+          const t = el.currentTime || 0;
+          samplePlaybackProgress({
+            allowCommit: true,
+            flushLibrary: true,
+            flushCloud: true,
+            overridePos: t,
+            nextActive: false,
+          });
           clearPauseFade(false);
           setIsPlaying(false);
           if (!recoveryInFlightRef.current) {
             setPlaybackStatus("paused");
+            playbackStatusRef.current = "paused";
           }
-          emitPlaybackClock("pause", el.currentTime || 0);
+          emitPlaybackClock("pause", t);
         }
       },
       handleEnded: () => {
         if (activeEngineRef.current === "html5" && usingFallbackAudioRef.current === isFallbackEl) {
           const el = isFallbackEl ? directAudio : corsAudio;
-          emitPlaybackClock("ended", el.currentTime || 0);
+          const t = el.currentTime || 0;
+          samplePlaybackProgress({
+            allowCommit: true,
+            flushLibrary: true,
+            flushCloud: true,
+            overridePos: t,
+            nextActive: false,
+          });
+          emitPlaybackClock("ended", t);
           flushActiveListeningSession(false, true);
           nextTrack();
         }
@@ -1755,34 +2027,69 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       youtubePlayerAdapter.attach(ytContainerRef.current, {
         onPlay: () => {
           if (activeEngineRef.current === "youtube") {
+            const t = youtubePlayerAdapter.getCurrentTime();
             isSeekingRef.current = false;
             if (!isPauseFadingRef.current) {
               setIsPlaying(true);
               setPlaybackStatus("playing");
+              playbackStatusRef.current = "playing";
+              samplePlaybackProgress({ allowCommit: false, resetToPos: t, nextActive: true });
             }
             setIsBuffering(false);
-            emitPlaybackClock("playing");
+            emitPlaybackClock("playing", t);
           }
         },
         onPause: () => {
           if (activeEngineRef.current === "youtube") {
+            const t = youtubePlayerAdapter.getCurrentTime();
+            samplePlaybackProgress({
+              allowCommit: true,
+              flushLibrary: true,
+              flushCloud: true,
+              overridePos: t,
+              nextActive: false,
+            });
             clearPauseFade(false);
             setIsPlaying(false);
             if (!recoveryInFlightRef.current) {
               setPlaybackStatus("paused");
+              playbackStatusRef.current = "paused";
             }
-            emitPlaybackClock("pause");
+            emitPlaybackClock("pause", t);
           }
         },
         onBuffering: (buffering) => {
           if (activeEngineRef.current === "youtube") {
+            const t = youtubePlayerAdapter.getCurrentTime();
+            if (buffering) {
+              samplePlaybackProgress({
+                allowCommit: true,
+                flushLibrary: true,
+                overridePos: t,
+                nextActive: false,
+              });
+            } else {
+              samplePlaybackProgress({
+                allowCommit: false,
+                resetToPos: t,
+                nextActive: stateRef.current.isPlaying && !isPauseFadingRef.current,
+              });
+            }
             setIsBuffering(buffering);
-            emitPlaybackClock(buffering ? "waiting" : "playing");
+            emitPlaybackClock(buffering ? "waiting" : "playing", t);
           }
         },
         onEnded: () => {
           if (activeEngineRef.current === "youtube") {
-            emitPlaybackClock("ended");
+            const t = youtubePlayerAdapter.getCurrentTime();
+            samplePlaybackProgress({
+              allowCommit: true,
+              flushLibrary: true,
+              flushCloud: true,
+              overridePos: t,
+              nextActive: false,
+            });
+            emitPlaybackClock("ended", t);
             flushActiveListeningSession(false, true);
             nextTrack();
           }
@@ -1790,6 +2097,15 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         onTimeUpdate: (sec) => {
           if (activeEngineRef.current === "youtube") {
             setCurrentTime(sec);
+            if (
+              !isSeekingRef.current &&
+              !isPauseFadingRef.current &&
+              playbackStatusRef.current === "playing" &&
+              stateRef.current.isPlaying &&
+              !stateRef.current.isBuffering
+            ) {
+              samplePlaybackProgress({ allowCommit: true, overridePos: sec });
+            }
             emitPlaybackClock("timeupdate", sec);
           }
         },
@@ -1798,6 +2114,12 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         },
         onError: (code, message) => {
           if (activeEngineRef.current !== "youtube") return;
+          samplePlaybackProgress({
+            allowCommit: true,
+            flushLibrary: true,
+            flushCloud: true,
+            nextActive: false,
+          });
           const activeSong = stateRef.current.queue[stateRef.current.currentIndex];
           if (recoverRuntimeRef.current && activeSong) {
             void recoverRuntimeRef.current(`YouTube IFrame error ${code}: ${message}`, {
@@ -1826,7 +2148,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         void webAudioCtxRef.current.close().catch(() => {});
       }
     };
-  }, [clearPauseFade, emitPlaybackClock, flushActiveListeningSession, nextTrack, showToast]);
+  }, [clearPauseFade, emitPlaybackClock, flushActiveListeningSession, nextTrack, samplePlaybackProgress, showToast]);
 
   const togglePlay = useCallback(() => {
     if (!currentTrack) return;
@@ -1841,6 +2163,8 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       clearPauseFade(false);
       setIsPlaying(true);
       setPlaybackStatus("playing");
+      playbackStatusRef.current = "playing";
+      samplePlaybackProgress({ allowCommit: false, nextActive: true });
       if (activeEngineRef.current === "youtube") {
         youtubePlayerAdapter.play();
       } else {
@@ -1887,6 +2211,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     loadAndPlayIndex,
     queue,
     rampOutputVolumeToTarget,
+    samplePlaybackProgress,
     smoothPauseWithFade,
     volume,
   ]);
@@ -1926,18 +2251,30 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const seek = useCallback(
     (seconds: number) => {
       if (activeEngineRef.current === "youtube") {
+        samplePlaybackProgress({ allowCommit: true, flushLibrary: true });
         const maxDur = youtubePlayerAdapter.getDuration() || stateRef.current.duration || 0;
         const clamped =
           maxDur > 0 ? Math.max(0, Math.min(seconds, maxDur)) : Math.max(0, seconds);
         isSeekingRef.current = true;
+        samplePlaybackProgress({ allowCommit: false, resetToPos: clamped, nextActive: false });
         youtubePlayerAdapter.seekTo(clamped);
         setCurrentTime(clamped);
         emitPlaybackClock("seeked", clamped);
         isSeekingRef.current = false;
+        samplePlaybackProgress({
+          allowCommit: false,
+          resetToPos: clamped,
+          nextActive: stateRef.current.isPlaying && !stateRef.current.isBuffering && !isPauseFadingRef.current,
+        });
         return;
       }
       const audio = getActiveHtml5Audio();
       if (activeEngineRef.current === "html5" && audio) {
+        samplePlaybackProgress({
+          allowCommit: true,
+          flushLibrary: true,
+          overridePos: Number.isFinite(audio.currentTime) ? audio.currentTime : undefined,
+        });
         const maxDur =
           Number.isFinite(audio.duration) && audio.duration > 0
             ? audio.duration
@@ -1945,6 +2282,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         const clamped =
           maxDur > 0 ? Math.max(0, Math.min(seconds, maxDur)) : Math.max(0, seconds);
         isSeekingRef.current = true;
+        samplePlaybackProgress({ allowCommit: false, resetToPos: clamped, nextActive: false });
         audio.currentTime = clamped;
         setCurrentTime(clamped);
         emitPlaybackClock("seeking", clamped);
@@ -1954,10 +2292,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       const maxDur = stateRef.current.duration || 0;
       const clamped =
         maxDur > 0 ? Math.max(0, Math.min(seconds, maxDur)) : Math.max(0, seconds);
+      samplePlaybackProgress({ allowCommit: false, resetToPos: clamped, nextActive: false });
       setCurrentTime(clamped);
       emitPlaybackClock("seeked", clamped);
     },
-    [emitPlaybackClock, getActiveHtml5Audio]
+    [emitPlaybackClock, getActiveHtml5Audio, samplePlaybackProgress]
   );
 
   const setVolume = useCallback(
@@ -2031,83 +2370,132 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
 
   const addToQueue = useCallback(
     (song: Song) => {
-      let duplicate = false;
-      setQueue((prev) => {
-        if (prev.length === 0) {
-          setTimeout(() => void loadAndPlayIndex([song], 0, 0), 0);
-          return [song];
-        }
-        const upcomingStart = Math.max(0, stateRef.current.currentIndex + 1);
-        if (prev.slice(upcomingStart).some((s) => s.id === song.id)) {
-          duplicate = true;
-          return prev;
-        }
-        return [...prev, song];
-      });
-      if (duplicate) {
-        showToast(`"${song.title}" is already queued up next`, "default");
-      } else {
+      const currentQueue = stateRef.current.queue;
+      if (currentQueue.length === 0) {
+        void loadAndPlayIndex([song], 0, 0);
         showToast(`Added "${song.title}" to queue`, "success");
+        return;
       }
+      const upcomingStart = Math.max(0, stateRef.current.currentIndex + 1);
+      if (currentQueue.slice(upcomingStart).some((s) => s.id === song.id)) {
+        showToast(`"${song.title}" is already queued up next`, "default");
+        return;
+      }
+      const next = [...currentQueue, song];
+      stateRef.current.queue = next;
+      setQueue(next);
+      showToast(`Added "${song.title}" to queue`, "success");
     },
     [loadAndPlayIndex, showToast]
   );
 
   const playNextInQueue = useCallback(
     (song: Song) => {
-      setQueue((prev) => {
-        if (prev.length === 0) {
-          setTimeout(() => void loadAndPlayIndex([song], 0, 0), 0);
-          return [song];
-        }
-        const currIdx = stateRef.current.currentIndex;
-        const beforeAndCurrent = prev.slice(0, currIdx + 1);
-        const upcomingWithoutDup = prev.slice(currIdx + 1).filter((s) => s.id !== song.id);
-        return [...beforeAndCurrent, song, ...upcomingWithoutDup];
-      });
+      const currentQueue = stateRef.current.queue;
+      if (currentQueue.length === 0) {
+        void loadAndPlayIndex([song], 0, 0);
+        showToast(`"${song.title}" will play next`, "success");
+        return;
+      }
+      const currIdx = stateRef.current.currentIndex;
+      const beforeAndCurrent = currentQueue.slice(0, currIdx + 1);
+      const upcomingWithoutDup = currentQueue.slice(currIdx + 1).filter((s) => s.id !== song.id);
+      const next = [...beforeAndCurrent, song, ...upcomingWithoutDup];
+      stateRef.current.queue = next;
+      setQueue(next);
       showToast(`"${song.title}" will play next`, "success");
     },
     [loadAndPlayIndex, showToast]
   );
 
-  const removeFromQueue = useCallback((index: number) => {
-    setQueue((prev) => {
-      if (index < 0 || index >= prev.length) return prev;
-      const next = prev.filter((_, i) => i !== index);
-      setCurrentIndex((curr) => {
-        if (next.length === 0) return -1;
-        if (index < curr) return curr - 1;
-        if (index === curr) return Math.min(curr, next.length - 1);
-        return curr;
-      });
-      return next;
+  const clearQueue = useCallback(() => {
+    samplePlaybackProgress({
+      allowCommit: true,
+      flushLibrary: true,
+      flushCloud: true,
+      nextActive: false,
     });
-  }, []);
+    flushActiveListeningSession(false, false);
+    posTrackerRef.current = null;
+    activeSessionRef.current = null;
+    playRequestIdRef.current += 1;
+    stopAllEngines();
+    if (audioRef.current) audioRef.current.src = "";
+    if (directAudioRef.current) directAudioRef.current.src = "";
+    setActiveEngine("none");
+    setStreamSupportsEq(false);
+    stateRef.current.queue = [];
+    stateRef.current.currentIndex = -1;
+    setQueue([]);
+    setCurrentIndex(-1);
+    setIsPlaying(false);
+    setIsBuffering(false);
+    setPlaybackStatus("idle");
+    setCurrentTime(0);
+    setDuration(0);
+    localStorage.removeItem(PLAYER_STATE_KEY);
+  }, [flushActiveListeningSession, samplePlaybackProgress, setActiveEngine, stopAllEngines]);
+
+  const removeFromQueue = useCallback(
+    (index: number) => {
+      const prev = stateRef.current.queue;
+      const curr = stateRef.current.currentIndex;
+      if (index < 0 || index >= prev.length) return;
+
+      const next = prev.filter((_, i) => i !== index);
+      if (next.length === 0) {
+        clearQueue();
+        return;
+      }
+
+      if (index === curr) {
+        const nextIdx = Math.min(curr, next.length - 1);
+        const target = next[nextIdx];
+        const startSec =
+          stateRef.current.autoMixEnabled &&
+          stateRef.current.autoMixPlayBestSection &&
+          typeof target?.selectedStartSec === "number" &&
+          target.selectedStartSec > 1
+            ? target.selectedStartSec
+            : 0;
+        void loadAndPlayIndex(next, nextIdx, startSec);
+        return;
+      }
+
+      const nextCurr = index < curr ? curr - 1 : curr;
+      stateRef.current.queue = next;
+      stateRef.current.currentIndex = nextCurr;
+      setQueue(next);
+      setCurrentIndex(nextCurr);
+    },
+    [clearQueue, loadAndPlayIndex]
+  );
 
   const reorderQueue = useCallback((fromIndex: number, toIndex: number) => {
-    setQueue((prev) => {
-      if (
-        fromIndex === toIndex ||
-        fromIndex < 0 ||
-        toIndex < 0 ||
-        fromIndex >= prev.length ||
-        toIndex >= prev.length
-      ) {
-        return prev;
-      }
-      const next = [...prev];
-      const [moved] = next.splice(fromIndex, 1);
-      next.splice(toIndex, 0, moved);
+    const prev = stateRef.current.queue;
+    const curr = stateRef.current.currentIndex;
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= prev.length ||
+      toIndex >= prev.length
+    ) {
+      return;
+    }
+    const next = [...prev];
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
 
-      setCurrentIndex((curr) => {
-        if (curr === fromIndex) return toIndex;
-        if (fromIndex < curr && toIndex >= curr) return curr - 1;
-        if (fromIndex > curr && toIndex <= curr) return curr + 1;
-        return curr;
-      });
+    let nextCurr = curr;
+    if (curr === fromIndex) nextCurr = toIndex;
+    else if (fromIndex < curr && toIndex >= curr) nextCurr = curr - 1;
+    else if (fromIndex > curr && toIndex <= curr) nextCurr = curr + 1;
 
-      return next;
-    });
+    stateRef.current.queue = next;
+    stateRef.current.currentIndex = nextCurr;
+    setQueue(next);
+    setCurrentIndex(nextCurr);
   }, []);
 
   const saveQueueAsPlaylist = useCallback(
@@ -2128,25 +2516,6 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     },
     [createPlaylist, showToast]
   );
-
-  const clearQueue = useCallback(() => {
-    flushActiveListeningSession(false, false);
-    activeSessionRef.current = null;
-    playRequestIdRef.current += 1;
-    stopAllEngines();
-    if (audioRef.current) audioRef.current.src = "";
-    if (directAudioRef.current) directAudioRef.current.src = "";
-    setActiveEngine("none");
-    setStreamSupportsEq(false);
-    setQueue([]);
-    setCurrentIndex(-1);
-    setIsPlaying(false);
-    setIsBuffering(false);
-    setPlaybackStatus("idle");
-    setCurrentTime(0);
-    setDuration(0);
-    localStorage.removeItem(PLAYER_STATE_KEY);
-  }, [flushActiveListeningSession, setActiveEngine, stopAllEngines]);
 
   const setQueueAndPlay = useCallback(
     (songs: Song[], startIndex = 0, startSeconds = 0) => {

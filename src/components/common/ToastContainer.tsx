@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import { useToast } from "../../context/ToastContext";
+import { toRenderableText } from "../../utils/errorUtils";
 
 export function ToastContainer() {
   const { toasts, dismissToast } = useToast();
@@ -34,7 +35,7 @@ export function ToastContainer() {
             ) : (
               <Info className="w-4 h-4 text-[#666666] dark:text-[#A1A1A1] shrink-0" />
             )}
-            <span className="flex-1 leading-snug">{toast.message}</span>
+            <span className="flex-1 leading-snug">{toRenderableText(toast.message, "Notification")}</span>
             <button
               type="button"
               onClick={() => dismissToast(toast.id)}

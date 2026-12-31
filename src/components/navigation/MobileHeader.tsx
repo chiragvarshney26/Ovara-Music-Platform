@@ -77,7 +77,14 @@ export function MobileHeader({ onOpenDrawer }: { onOpenDrawer: () => void }) {
           aria-label="Profile"
           className="w-11 h-11 flex items-center justify-center rounded-xl text-[#666666] hover:text-[#111111] hover:bg-black/[0.05] dark:text-[#A0A0A0] dark:hover:text-white dark:hover:bg-white/[0.06] transition-colors"
         >
-          {user?.name ? (
+          {user?.avatarUrl ? (
+            <img
+              src={user.avatarUrl}
+              alt={user.name || "Profile"}
+              className="w-7 h-7 rounded-full object-cover border border-black/[0.12] dark:border-white/[0.18]"
+              referrerPolicy="no-referrer"
+            />
+          ) : user?.name ? (
             <span className="w-7 h-7 rounded-full bg-[#EFEFEF] dark:bg-[#191919] border border-black/[0.10] dark:border-white/[0.15] flex items-center justify-center text-xs font-semibold text-[#111111] dark:text-white">
               {user.name.slice(0, 1).toUpperCase()}
             </span>

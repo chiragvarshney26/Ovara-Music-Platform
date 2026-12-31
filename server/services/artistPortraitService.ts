@@ -1,10 +1,10 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { SpotifyProvider } from "../providers/spotifyProvider.ts";
+import { sharedSpotifyProvider } from "../providers/spotifyProvider.ts";
 import { isDatabaseReady, upsertArtistPortraitInDb } from "../db/index.ts";
 
-const spotifyProvider = new SpotifyProvider();
+const spotifyProvider = sharedSpotifyProvider;
 import type {
   ArtistCropPosition,
   ArtistImageQualityStatus,

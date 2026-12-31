@@ -10,6 +10,7 @@ import {
   Mic2,
   PanelLeftClose,
   PanelLeftOpen,
+  Phone,
   Radio,
   Search,
   Settings,
@@ -51,11 +52,13 @@ const ACCOUNT_NAV = [
 export function DesktopSidebar({
   collapsed,
   onToggleCollapse,
+  onOpenContact,
 }: {
   collapsed: boolean;
   onToggleCollapse: () => void;
+  onOpenContact: () => void;
 }) {
-  const { isAuthenticated } = useAuth();
+  const { user, isAuthenticated } = useAuth();
   const linkClass = (isActive: boolean, accent?: boolean) =>
     `group flex items-center ${
       collapsed ? "justify-center px-0" : "gap-3 px-3.5"
@@ -152,20 +155,46 @@ export function DesktopSidebar({
         </div>
 
         <div className="space-y-1 pt-4 border-t border-black/[0.07] dark:border-white/[0.06]">
+          <button
+            type="button"
+            onClick={onOpenContact}
+            title={collapsed ? "Contact" : undefined}
+            className={`w-full ${linkClass(false)}`}
+          >
+            <Phone className="w-[18px] h-[18px] shrink-0" />
+            {!collapsed && <span>Contact</span>}
+          </button>
+        </div>
+
+        <div className="space-y-1 pt-4 border-t border-black/[0.07] dark:border-white/[0.06]">
           {!collapsed && (
             <p className="px-3.5 pb-1 text-xs font-medium text-[#7A7A7A] dark:text-[#A0A0A0]/70">Account</p>
           )}
           {ACCOUNT_NAV.map((item) => {
             const Icon = item.icon;
+            const isProfileItem = item.to === "/profile";
             return (
               <NavLink
                 key={item.to}
                 to={item.to}
-                title={collapsed ? item.label : undefined}
+                title={collapsed ? (isProfileItem && user?.name ? user.name : item.label) : undefined}
                 className={({ isActive }) => linkClass(isActive)}
               >
-                <Icon className="w-[18px] h-[18px] shrink-0" />
-                {!collapsed && <span>{item.label}</span>}
+                {isProfileItem && user?.avatarUrl ? (
+                  <img
+                    src={user.avatarUrl}
+                    alt={user.name || "Profile"}
+                    className="w-[18px] h-[18px] rounded-full object-cover shrink-0 border border-black/[0.12] dark:border-white/[0.18]"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <Icon className="w-[18px] h-[18px] shrink-0" />
+                )}
+                {!collapsed && (
+                  <span className="truncate">
+                    {isProfileItem && user?.name ? user.name : item.label}
+                  </span>
+                )}
               </NavLink>
             );
           })}

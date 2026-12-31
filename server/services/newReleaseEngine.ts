@@ -4,6 +4,7 @@ import { fileURLToPath } from "url";
 import { getPool, isDatabaseReady } from "../db/index.ts";
 import { musicBrainzClient, type MusicBrainzRecordingTrack } from "../providers/musicBrainzProvider.ts";
 import { getITunesProvider, getSpotifyProvider } from "../providers/providerRegistry.ts";
+import { SpotifyApiError } from "../providers/spotifyProvider.ts";
 import type {
   AlbumDTO,
   ReleaseStatus,
@@ -1201,8 +1202,18 @@ export async function syncUpcomingAndNewReleases(options?: {
           });
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "Spotify new releases lookup failed";
-        errors.push(msg);
+        const spErr = err instanceof SpotifyApiError ? err : null;
+        if (
+          spErr &&
+          (spErr.errorType === "forbidden_restriction" ||
+            spErr.errorType === "rate_limit" ||
+            spErr.errorType === "network_error")
+        ) {
+          // Optional Spotify supplement handles its own cooldowns without failing overall discovery
+        } else {
+          const msg = err instanceof Error ? err.message : "Spotify new releases lookup failed";
+          errors.push(msg);
+        }
       }
     }
   }

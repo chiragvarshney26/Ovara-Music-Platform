@@ -50,6 +50,14 @@ service cloud.firestore {
       return val is string && val.size() <= maxLen && (val.size() == 0 || val.matches('^https?://.+'));
     }
 
+    function isOptionalAvatarUrl(val, maxLen) {
+      return val is string && val.size() <= maxLen && (
+        val.size() == 0 ||
+        val.matches('^https?://.+') ||
+        val.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,.+')
+      );
+    }
+
     function isValidProvider(val) {
       return val is string && val in ['jamendo', 'youtube', 'spotify', 'itunes'];
     }
@@ -100,6 +108,50 @@ service cloud.firestore {
         && data.email.size() <= 160
         && data.plan is string
         && data.plan.size() >= 1 && data.plan.size() <= 40
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfilePreferences(data, userId) {
+      return data.ownerId is string
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.username is string
+        && data.username.size() <= 40
+        && data.username.matches('^[a-zA-Z0-9._]*$')
+        && data.bio is string
+        && data.bio.size() <= 240
+        && isOptionalAvatarUrl(data.avatarUrl, 65000)
+        && data.favoriteArtists is list && data.favoriteArtists.size() <= 25
+        && data.preferredGenres is list && data.preferredGenres.size() <= 20
+        && data.preferredLanguages is list && data.preferredLanguages.size() <= 20
+        && data.followedArtists is list && data.followedArtists.size() <= 60
+        && data.notifications is map
+        && data.notifications.keys().hasAll(['trendingAlerts', 'playlistUpdates', 'aiDjSuggestions'])
+        && data.notifications.keys().hasOnly(['trendingAlerts', 'playlistUpdates', 'aiDjSuggestions'])
+        && data.notifications.trendingAlerts is bool
+        && data.notifications.playlistUpdates is bool
+        && data.notifications.aiDjSuggestions is bool
+        && data.privacy is map
+        && data.privacy.keys().hasAll(['privateListening', 'showListeningActivity', 'personalizedMixes'])
+        && data.privacy.keys().hasOnly(['privateListening', 'showListeningActivity', 'personalizedMixes'])
+        && data.privacy.privateListening is bool
+        && data.privacy.showListeningActivity is bool
+        && data.privacy.personalizedMixes is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserListeningStats(data, userId) {
+      return data.ownerId is string
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.totalListenedSeconds is number
+        && data.totalListenedSeconds >= 0 && data.totalListenedSeconds <= 1000000000
+        && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
@@ -421,6 +473,65 @@ service cloud.firestore {
             (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'plan', 'updatedAt']))
           );
         allow delete: if isValidId(docId) && (isVerifiedOwner(userId) || isAdmin());
+      }
+
+      match /profile/{docId} {
+        allow get: if isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(docId)
+          && docId == 'preferences'
+          && incoming().keys().hasAll([
+            'ownerId', 'displayName', 'username', 'bio', 'avatarUrl',
+            'favoriteArtists', 'preferredGenres', 'preferredLanguages', 'followedArtists',
+            'notifications', 'privacy', 'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerId', 'displayName', 'username', 'bio', 'avatarUrl',
+            'favoriteArtists', 'preferredGenres', 'preferredLanguages', 'followedArtists',
+            'notifications', 'privacy', 'createdAt', 'updatedAt'
+          ])
+          && isValidUserProfilePreferences(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (parentUserExists(userId) || parentUserExistsAfter(userId));
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(docId)
+          && docId == 'preferences'
+          && isValidUserProfilePreferences(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'username', 'bio', 'avatarUrl',
+            'favoriteArtists', 'preferredGenres', 'preferredLanguages', 'followedArtists',
+            'notifications', 'privacy', 'updatedAt'
+          ]);
+        allow delete: if isValidId(docId) && (isVerifiedOwner(userId) || isAdmin());
+      }
+
+      match /stats/{statId} {
+        allow get: if isValidId(statId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(statId)
+          && statId == 'listening'
+          && incoming().keys().hasAll(['ownerId', 'totalListenedSeconds', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'totalListenedSeconds', 'createdAt', 'updatedAt'])
+          && isValidUserListeningStats(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (parentUserExists(userId) || parentUserExistsAfter(userId));
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(statId)
+          && statId == 'listening'
+          && isValidUserListeningStats(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().totalListenedSeconds >= existing().totalListenedSeconds
+          && incoming().diff(existing()).affectedKeys().hasOnly(['totalListenedSeconds', 'updatedAt']);
+        allow delete: if isValidId(statId) && (isVerifiedOwner(userId) || isAdmin());
       }
 
       match /likedSongs/{songId} {

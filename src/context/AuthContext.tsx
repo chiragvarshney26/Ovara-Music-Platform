@@ -1,9 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import {
+  EmailAuthProvider,
+  applyActionCode,
   browserLocalPersistence,
   browserSessionPersistence,
+  confirmPasswordReset,
   createUserWithEmailAndPassword,
+  linkWithCredential,
   onAuthStateChanged,
+  reauthenticateWithPopup,
   reload,
   sendEmailVerification,
   sendPasswordResetEmail,
@@ -12,14 +17,17 @@ import {
   signInWithPopup,
   signOut,
   updateProfile,
+  verifyPasswordResetCode,
+  type ActionCodeSettings,
   type User,
 } from "firebase/auth";
 import type { LoginPayload, RegisterPayload } from "../services/authService";
 import { setAuthToken } from "../services/api";
 import { ADMIN_EMAIL, auth, ensureFirestoreOnline, googleProvider, isOfflineFirestoreError } from "../services/firebase";
-import { ensureUserProfileDocs } from "../services/firestoreSync";
+import { ensureUserProfileDocs, loadUserProfileFromFirestore } from "../services/firestoreSync";
 import type { AppSettings, UserProfile } from "../types/music";
 import { getApiBaseUrl } from "../utils/format";
+import { normalizeErrorMessage } from "../utils/errorUtils";
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
@@ -70,11 +78,20 @@ interface AuthContextValue {
   login: (payload: LoginWithOptionsPayload) => Promise<boolean>;
   register: (payload: RegisterPayload) => Promise<boolean>;
   resetPassword: (email: string) => Promise<boolean>;
+  verifyResetCode: (oobCode: string) => Promise<string | null>;
+  confirmNewPassword: (oobCode: string, newPassword: string) => Promise<boolean>;
+  verifyEmailWithCode: (oobCode: string) => Promise<boolean>;
+  linkEmailPassword: (newPassword: string) => Promise<boolean>;
   resendVerificationEmail: () => Promise<boolean>;
   refreshVerificationStatus: () => Promise<boolean>;
   logout: () => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
   updateLocalProfile: (name: string, email: string) => void;
+  updateUserProfile: (patch: {
+    displayName?: string;
+    email?: string;
+    avatarUrl?: string;
+  }) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -114,24 +131,63 @@ function formatFirebaseAuthError(err: unknown, fallback = "Authentication failed
       return "An account already exists with this email using a different sign-in method. Sign in with that method instead.";
     case "auth/missing-email":
       return "Please enter your email address.";
-    default:
-      if (err instanceof Error && err.message) {
-        return err.message.replace(/^Firebase:\s*/i, "").replace(/\s*\(auth\/[^)]+\)\.?$/i, "").trim() || fallback;
-      }
-      return fallback;
+    case "auth/expired-action-code":
+      return "This link has expired. Please request a new reset link.";
+    case "auth/invalid-action-code":
+      return "This link is invalid or has already been used. Request a new link below.";
+    case "auth/provider-already-linked":
+      return "Email & Password login is already enabled on this account.";
+    case "auth/requires-recent-login":
+      return "For security, please confirm your sign-in and try again.";
+    default: {
+      const normalized = normalizeErrorMessage(err, fallback);
+      return (
+        normalized
+          .replace(/^Firebase:\s*/i, "")
+          .replace(/\s*\(auth\/[^)]+\)\.?$/i, "")
+          .trim() || fallback
+      );
+    }
   }
 }
 
-function buildUserProfileFromFirebase(fbUser: User, overrideName?: string): UserProfile {
+function readCachedExtendedProfile(uid: string): { displayName?: string; avatarUrl?: string } | null {
+  try {
+    const raw = localStorage.getItem(`ovara_profile_ext_v1:${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { displayName?: unknown; avatarUrl?: unknown };
+    return {
+      displayName: typeof parsed.displayName === "string" ? parsed.displayName.trim() : undefined,
+      avatarUrl: typeof parsed.avatarUrl === "string" ? parsed.avatarUrl : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildUserProfileFromFirebase(
+  fbUser: User,
+  overrideName?: string,
+  overrideAvatar?: string
+): UserProfile {
+  const cached = readCachedExtendedProfile(fbUser.uid);
+  const resolvedAvatar =
+    overrideAvatar !== undefined
+      ? overrideAvatar
+      : cached && cached.avatarUrl !== undefined
+      ? cached.avatarUrl
+      : fbUser.photoURL || undefined;
+
   return {
     id: fbUser.uid,
     name:
       (overrideName && overrideName.trim()) ||
+      (cached?.displayName && cached.displayName.trim()) ||
       fbUser.displayName ||
       fbUser.email?.split("@")[0] ||
       "Listener",
     email: fbUser.email || "",
-    avatarUrl: fbUser.photoURL || undefined,
+    avatarUrl: resolvedAvatar || undefined,
     plan: "Cloud Sync",
     joinedYear: String(new Date().getFullYear()),
     source: "firebase",
@@ -201,14 +257,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const next = buildUserProfileFromFirebase(fbUser);
         setUser(next);
         if (fbUser.emailVerified) {
-          try {
+          const hydrateCloudProfile = async () => {
             await ensureUserProfileDocs(fbUser);
+            const cloud = await loadUserProfileFromFirestore(fbUser.uid).catch(() => null);
+            if (cloud && auth.currentUser?.uid === fbUser.uid) {
+              setUser((prev) => {
+                if (!prev || prev.id !== fbUser.uid) return prev;
+                const cloudName = cloud.displayName?.trim() || prev.name;
+                const cloudAvatar =
+                  cloud.preferences !== undefined
+                    ? cloud.preferences.avatarUrl || undefined
+                    : cloud.photoURL !== undefined
+                    ? cloud.photoURL || undefined
+                    : prev.avatarUrl;
+                return {
+                  ...prev,
+                  name: cloudName,
+                  avatarUrl: cloudAvatar,
+                };
+              });
+            }
+          };
+
+          try {
+            await hydrateCloudProfile();
           } catch (err) {
             if (isOfflineFirestoreError(err)) {
               if (typeof window !== "undefined") {
                 onlineListener = () => {
                   void ensureFirestoreOnline(true).then(() =>
-                    ensureUserProfileDocs(fbUser).catch(() => {})
+                    hydrateCloudProfile().catch(() => {})
                   );
                 };
                 window.addEventListener("online", onlineListener, { once: true });
@@ -331,13 +409,129 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const resetPassword = useCallback(async (email: string) => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      setAuthError("Please enter your email address.");
+      return false;
+    }
     setLoading(true);
     setAuthError(null);
     try {
-      await sendPasswordResetEmail(auth, email.trim());
+      auth.useDeviceLanguage();
+      const continueUrl =
+        typeof window !== "undefined" ? `${window.location.origin}/auth/action` : undefined;
+
+      if (continueUrl) {
+        const actionCodeSettings: ActionCodeSettings = {
+          url: continueUrl,
+          handleCodeInApp: true,
+        };
+        try {
+          await sendPasswordResetEmail(auth, cleanEmail, actionCodeSettings);
+          return true;
+        } catch (err) {
+          const code =
+            typeof err === "object" && err !== null && "code" in err
+              ? String((err as { code?: unknown }).code || "")
+              : "";
+          if (
+            code !== "auth/unauthorized-continue-uri" &&
+            code !== "auth/invalid-continue-uri" &&
+            code !== "auth/missing-continue-uri"
+          ) {
+            throw err;
+          }
+        }
+      }
+
+      await sendPasswordResetEmail(auth, cleanEmail);
       return true;
     } catch (err) {
       setAuthError(formatFirebaseAuthError(err, "Could not send password reset email."));
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const verifyResetCode = useCallback(async (oobCode: string) => {
+    setLoading(true);
+    setAuthError(null);
+    try {
+      const accountEmail = await verifyPasswordResetCode(auth, oobCode);
+      return accountEmail;
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err, "This password reset link is invalid or expired."));
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const confirmNewPassword = useCallback(async (oobCode: string, newPassword: string) => {
+    setLoading(true);
+    setAuthError(null);
+    try {
+      await confirmPasswordReset(auth, oobCode, newPassword);
+      return true;
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err, "Could not update password. Request a new reset link."));
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const verifyEmailWithCode = useCallback(async (oobCode: string) => {
+    setLoading(true);
+    setAuthError(null);
+    try {
+      await applyActionCode(auth, oobCode);
+      if (auth.currentUser) {
+        await reload(auth.currentUser).catch(() => {});
+        await auth.currentUser.getIdToken(true).catch(() => {});
+        setFirebaseUser(auth.currentUser);
+      }
+      setAuthRevision((r) => r + 1);
+      return true;
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err, "This verification link is invalid or expired."));
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const linkEmailPassword = useCallback(async (newPassword: string) => {
+    const current = auth.currentUser;
+    if (!current || !current.email) {
+      setAuthError("Please sign in with an email account first.");
+      return false;
+    }
+    setLoading(true);
+    setAuthError(null);
+    try {
+      const credential = EmailAuthProvider.credential(current.email, newPassword);
+      try {
+        await linkWithCredential(current, credential);
+      } catch (err) {
+        const code =
+          typeof err === "object" && err !== null && "code" in err
+            ? String((err as { code?: unknown }).code || "")
+            : "";
+        if (code === "auth/requires-recent-login") {
+          await reauthenticateWithPopup(current, googleProvider);
+          await linkWithCredential(current, credential);
+        } else {
+          throw err;
+        }
+      }
+      await reload(current).catch(() => {});
+      setFirebaseUser(auth.currentUser);
+      setAuthRevision((r) => r + 1);
+      return true;
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err, "Could not add password login to your account."));
       return false;
     } finally {
       setLoading(false);
@@ -393,12 +587,71 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         id: user?.id || "local-listener",
         name: name.trim() || "Listener",
         email: email.trim(),
+        avatarUrl: user?.avatarUrl,
         plan: user?.plan || "Local",
         joinedYear: user?.joinedYear || String(new Date().getFullYear()),
         source: user?.source || "local",
       };
       setUser(next);
-      localStorage.setItem("ovara_user_profile", JSON.stringify(next));
+      try {
+        localStorage.setItem("ovara_user_profile", JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors cleanly
+      }
+    },
+    [user]
+  );
+
+  const updateUserProfile = useCallback(
+    async (patch: { displayName?: string; email?: string; avatarUrl?: string }) => {
+      const cleanName =
+        patch.displayName !== undefined
+          ? patch.displayName.trim() || "Listener"
+          : user?.name || "Listener";
+      const hasAvatarPatch = patch.avatarUrl !== undefined;
+      const cleanAvatar = hasAvatarPatch ? (patch.avatarUrl || "").trim() : user?.avatarUrl || "";
+      const cleanEmail = patch.email !== undefined ? patch.email.trim() : user?.email || "";
+
+      if (auth.currentUser) {
+        const authPatch: { displayName?: string; photoURL?: string } = {};
+        if (patch.displayName !== undefined) {
+          authPatch.displayName = cleanName;
+        }
+        // Firebase Auth photoURL only accepts short HTTP(S) URLs or empty string (rejects data URIs)
+        if (hasAvatarPatch) {
+          if (cleanAvatar === "") {
+            authPatch.photoURL = "";
+          } else if (/^https?:\/\/.+/i.test(cleanAvatar) && cleanAvatar.length <= 500) {
+            authPatch.photoURL = cleanAvatar;
+          }
+        }
+        if (Object.keys(authPatch).length > 0) {
+          try {
+            await updateProfile(auth.currentUser, authPatch);
+            setFirebaseUser(auth.currentUser);
+          } catch (err) {
+            console.warn("Firebase Auth updateProfile skipped:", err);
+          }
+        }
+      }
+
+      const next: UserProfile = {
+        id: auth.currentUser?.uid || user?.id || "local-listener",
+        name: cleanName,
+        email: auth.currentUser?.email || cleanEmail,
+        avatarUrl: cleanAvatar || undefined,
+        plan: user?.plan || (auth.currentUser ? "Cloud Sync" : "Local"),
+        joinedYear: user?.joinedYear || String(new Date().getFullYear()),
+        source: auth.currentUser ? "firebase" : user?.source || "local",
+      };
+
+      setUser(next);
+      try {
+        localStorage.setItem("ovara_user_profile", JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors cleanly
+      }
+      setAuthRevision((r) => r + 1);
     },
     [user]
   );
@@ -460,11 +713,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         login,
         register,
         resetPassword,
+        verifyResetCode,
+        confirmNewPassword,
+        verifyEmailWithCode,
+        linkEmailPassword,
         resendVerificationEmail,
         refreshVerificationStatus,
         logout,
         updateSettings,
         updateLocalProfile,
+        updateUserProfile,
       }}
     >
       {children}

@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { ArrowRight, Loader2, Radio } from "lucide-react";
 import { ArtistAvatar } from "../common/ArtistAvatar";
 import type { HomeArtistItem } from "../../types/music";
+import { toRenderableText } from "../../utils/errorUtils";
 
 interface TopArtistsSectionProps {
   artists: HomeArtistItem[];
@@ -79,7 +80,7 @@ export const TopArtistsSection = memo(function TopArtistsSection({
                 >
                   {artist.name}
                 </Link>
-                <p className="text-xs text-[#666666] dark:text-[#999999] truncate">{artist.reason}</p>
+                <p className="text-xs text-[#666666] dark:text-[#999999] truncate">{toRenderableText(artist.reason)}</p>
               </div>
 
               <button

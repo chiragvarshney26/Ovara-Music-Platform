@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   Bell,
@@ -24,6 +24,7 @@ import {
   Shield,
   Sliders,
   Trash2,
+  Upload,
   User,
   UserCheck,
   UserPlus,
@@ -40,6 +41,17 @@ import { Artwork } from "../../components/common/Artwork";
 import { ArtistAvatar } from "../../components/common/ArtistAvatar";
 import { ProfileUnfoldedArchive } from "../../components/unfolded/ProfileUnfoldedArchive";
 import { musicService } from "../../services/musicService";
+import {
+  loadUserProfileFromFirestore,
+  saveUserProfileToFirestore,
+  type CloudProfilePreferences,
+} from "../../services/firestoreSync";
+import {
+  isValidAvatarValue,
+  processAvatarFile,
+  uploadAvatarToBackendIfAvailable,
+} from "../../utils/avatarUpload";
+import { normalizeErrorMessage } from "../../utils/errorUtils";
 import type { Artist, Song } from "../../types/music";
 
 type ProfileTab = "overview" | "liked" | "playlists" | "history" | "artists" | "account";
@@ -144,7 +156,8 @@ function loadExtendedProfile(scopeId?: string, defaultName?: string, defaultEmai
       ...parsed,
       displayName: parsed.displayName || fallback.displayName,
       username: parsed.username || fallback.username,
-      avatarUrl: parsed.avatarUrl ?? fallback.avatarUrl,
+      bio: typeof parsed.bio === "string" ? parsed.bio : fallback.bio,
+      avatarUrl: typeof parsed.avatarUrl === "string" ? parsed.avatarUrl : fallback.avatarUrl,
       favoriteArtists: Array.isArray(parsed.favoriteArtists) ? parsed.favoriteArtists : fallback.favoriteArtists,
       preferredGenres: Array.isArray(parsed.preferredGenres) ? parsed.preferredGenres : fallback.preferredGenres,
       preferredLanguages: Array.isArray(parsed.preferredLanguages) ? parsed.preferredLanguages : fallback.preferredLanguages,
@@ -157,11 +170,24 @@ function loadExtendedProfile(scopeId?: string, defaultName?: string, defaultEmai
   }
 }
 
-function formatListeningDuration(totalMinutes: number): string {
-  if (totalMinutes < 60) return `${Math.max(0, Math.round(totalMinutes))}m`;
-  const hrs = Math.floor(totalMinutes / 60);
-  const mins = Math.round(totalMinutes % 60);
-  return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+function formatListeningDuration(totalSeconds: number): string {
+  const safeSeconds = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
+  if (safeSeconds === 0) return "0 min";
+  if (safeSeconds < 60) return `${safeSeconds} sec`;
+
+  const totalMinutes = Math.floor(safeSeconds / 60);
+  if (totalMinutes < 60) return `${totalMinutes} min`;
+
+  const totalHours = Math.floor(totalMinutes / 60);
+  if (totalHours < 24) {
+    const mins = totalMinutes % 60;
+    return mins > 0 ? `${totalHours} hr ${mins} min` : `${totalHours} hr`;
+  }
+
+  const days = Math.floor(totalHours / 24);
+  const hrs = totalHours % 24;
+  const dayLabel = days === 1 ? "day" : "days";
+  return hrs > 0 ? `${days} ${dayLabel} ${hrs} hr` : `${days} ${dayLabel}`;
 }
 
 function formatRelativePlayedAt(iso: string): string {
@@ -194,17 +220,22 @@ export function ProfilePage() {
     isAuthenticated,
     needsEmailVerification,
     loading,
+    authError,
+    clearAuthError,
     signInWithGoogle,
+    resetPassword,
+    linkEmailPassword,
     resendVerificationEmail,
     refreshVerificationStatus,
     logout,
-    updateLocalProfile,
+    updateUserProfile,
   } = useAuth();
   const {
     likedSongs,
     userPlaylists,
     recentlyPlayed,
     listeningHistory,
+    totalListenedSeconds,
     clearRecentlyPlayed,
   } = useLibrary();
   const { setQueueAndPlay } = useAudioPlayer();
@@ -228,6 +259,21 @@ export function ProfilePage() {
   const [artistInput, setArtistInput] = useState("");
   const [draftGenres, setDraftGenres] = useState<string[]>([]);
   const [draftLanguages, setDraftLanguages] = useState<string[]>([]);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [linkNewPassword, setLinkNewPassword] = useState("");
+  const [linkConfirmPassword, setLinkConfirmPassword] = useState("");
+  const [linkPasswordError, setLinkPasswordError] = useState<string | null>(null);
+  const [passwordJustLinked, setPasswordJustLinked] = useState(false);
+  const [profileResetSent, setProfileResetSent] = useState(false);
+  const avatarFileInputRef = useRef<HTMLInputElement>(null);
+
+  const linkedProviders = useMemo(
+    () => (firebaseUser?.providerData || []).map((p) => p.providerId),
+    [firebaseUser, passwordJustLinked]
+  );
+  const hasGoogleProvider = linkedProviders.includes("google.com");
+  const hasPasswordProvider = passwordJustLinked || linkedProviders.includes("password");
 
   const [verifiedArtistPortraits, setVerifiedArtistPortraits] = useState<Map<string, Artist>>(
     () => new Map()
@@ -252,19 +298,76 @@ export function ProfilePage() {
   }, []);
 
   useEffect(() => {
-    setProfileExt(
-      loadExtendedProfile(
-        scopeId,
-        user?.name,
-        user?.email,
-        user?.avatarUrl || firebaseUser?.photoURL || undefined
-      )
+    const localInitial = loadExtendedProfile(
+      scopeId,
+      user?.name,
+      user?.email,
+      user?.avatarUrl || firebaseUser?.photoURL || undefined
     );
-  }, [scopeId, user?.name, user?.email, user?.avatarUrl, firebaseUser?.photoURL]);
+    setProfileExt(localInitial);
 
-  const persistProfileExt = (updater: (prev: ExtendedProfileData) => ExtendedProfileData) => {
+    if (!firebaseUser?.uid || !firebaseUser.emailVerified) {
+      return;
+    }
+
+    let active = true;
+    loadUserProfileFromFirestore(firebaseUser.uid)
+      .then((cloud) => {
+        if (!active || !cloud) return;
+        const prefs = cloud.preferences;
+        if (prefs) {
+          const merged: ExtendedProfileData = {
+            displayName: prefs.displayName || localInitial.displayName,
+            username: prefs.username || localInitial.username,
+            bio: prefs.bio,
+            avatarUrl: prefs.avatarUrl,
+            favoriteArtists: prefs.favoriteArtists,
+            preferredGenres: prefs.preferredGenres,
+            preferredLanguages: prefs.preferredLanguages,
+            followedArtists: prefs.followedArtists,
+            notifications: prefs.notifications,
+            privacy: prefs.privacy,
+          };
+          setProfileExt(merged);
+          try {
+            localStorage.setItem(getStorageKey(scopeId), JSON.stringify(merged));
+          } catch {
+            // Ignore storage quota errors cleanly
+          }
+        } else if (localStorage.getItem(getStorageKey(scopeId))) {
+          void saveUserProfileToFirestore(firebaseUser.uid, localInitial).catch(() => {});
+        } else if (cloud.displayName || cloud.photoURL) {
+          setProfileExt((prev) => {
+            const next: ExtendedProfileData = {
+              ...prev,
+              displayName: cloud.displayName || prev.displayName,
+              avatarUrl: cloud.photoURL ?? prev.avatarUrl,
+            };
+            try {
+              localStorage.setItem(getStorageKey(scopeId), JSON.stringify(next));
+            } catch {
+              // Ignore storage quota errors cleanly
+            }
+            return next;
+          });
+        }
+      })
+      .catch(() => {
+        // Offline or unreachable — cached localStorage state remains intact
+      });
+
+    return () => {
+      active = false;
+    };
+    // Hydrate on account scope / verification transitions only to avoid clobbering active edits
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopeId, firebaseUser?.uid, firebaseUser?.emailVerified]);
+
+  const persistProfileExt = (updater: (prev: ExtendedProfileData) => ExtendedProfileData): ExtendedProfileData => {
+    let computed!: ExtendedProfileData;
     setProfileExt((prev) => {
       const next = updater(prev);
+      computed = next;
       try {
         localStorage.setItem(getStorageKey(scopeId), JSON.stringify(next));
       } catch {
@@ -272,6 +375,12 @@ export function ProfilePage() {
       }
       return next;
     });
+    return computed;
+  };
+
+  const syncPreferencesToCloud = async (nextProfile: CloudProfilePreferences) => {
+    if (!firebaseUser?.uid || !firebaseUser.emailVerified) return;
+    await saveUserProfileToFirestore(firebaseUser.uid, nextProfile);
   };
 
   const openEditModal = () => {
@@ -279,7 +388,7 @@ export function ProfilePage() {
     setDraftUsername(profileExt.username || deriveHandle(user?.name, user?.email));
     setDraftBio(profileExt.bio);
     setDraftEmail(user?.email || "");
-    setDraftAvatarUrl(profileExt.avatarUrl || user?.avatarUrl || "");
+    setDraftAvatarUrl(profileExt.avatarUrl);
     setDraftArtists(profileExt.favoriteArtists);
     setDraftGenres(profileExt.preferredGenres);
     setDraftLanguages(profileExt.preferredLanguages);
@@ -287,40 +396,76 @@ export function ProfilePage() {
     setEditModalOpen(true);
   };
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleAvatarFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setUploadingAvatar(true);
+    try {
+      const dataUri = await processAvatarFile(file);
+      const finalAvatarUrl = await uploadAvatarToBackendIfAvailable(dataUri, file.name);
+      setDraftAvatarUrl(finalAvatarUrl);
+      showToast("Photo ready — click Save Changes to apply", "success");
+    } catch (err) {
+      showToast(normalizeErrorMessage(err, "Could not process selected photo."), "error");
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingProfile || uploadingAvatar) return;
+
     const cleanName = draftName.trim() || "OVARA Listener";
     const cleanHandle = draftUsername
       .trim()
       .replace(/^@+/, "")
       .toLowerCase()
-      .replace(/[^a-z0-9._]/g, "");
+      .replace(/[^a-z0-9._]/g, "")
+      .slice(0, 40);
     const rawAvatar = draftAvatarUrl.trim();
-    const safeAvatar =
-      rawAvatar && /^https?:\/\//i.test(rawAvatar) ? rawAvatar.slice(0, 500) : "";
 
-    if (rawAvatar && !safeAvatar) {
-      showToast("Profile picture URL must start with http:// or https://", "error");
+    if (rawAvatar && !isValidAvatarValue(rawAvatar)) {
+      showToast("Profile photo must be an uploaded image or a valid http:// / https:// URL.", "error");
       return;
     }
 
-    persistProfileExt((prev) => ({
-      ...prev,
+    const nextProfile: ExtendedProfileData = {
+      ...profileExt,
       displayName: cleanName,
       username: cleanHandle || deriveHandle(cleanName, draftEmail),
       bio: draftBio.trim().slice(0, 240),
-      avatarUrl: safeAvatar,
-      favoriteArtists: draftArtists,
-      preferredGenres: draftGenres,
-      preferredLanguages: draftLanguages,
-    }));
+      avatarUrl: rawAvatar,
+      favoriteArtists: draftArtists.slice(0, 25),
+      preferredGenres: draftGenres.slice(0, 20),
+      preferredLanguages: draftLanguages.slice(0, 20),
+    };
 
-    if (!firebaseUser) {
-      updateLocalProfile(cleanName, draftEmail.trim());
+    setSavingProfile(true);
+    try {
+      persistProfileExt(() => nextProfile);
+      await updateUserProfile({
+        displayName: cleanName,
+        email: draftEmail.trim(),
+        avatarUrl: rawAvatar,
+      });
+      await syncPreferencesToCloud(nextProfile);
+      setEditModalOpen(false);
+      showToast(
+        needsEmailVerification
+          ? "Saved locally — verify your email to sync across devices"
+          : "Profile saved permanently",
+        "success"
+      );
+    } catch (err) {
+      showToast(
+        normalizeErrorMessage(err, "Failed to sync profile changes to the cloud."),
+        "error"
+      );
+    } finally {
+      setSavingProfile(false);
     }
-
-    setEditModalOpen(false);
-    showToast("Profile updated", "success");
   };
 
   const toggleFollowArtist = (artistName: string) => {
@@ -329,12 +474,16 @@ export function ProfilePage() {
     const exists = profileExt.followedArtists.some(
       (a) => a.toLowerCase() === clean.toLowerCase()
     );
-    persistProfileExt((prev) => ({
-      ...prev,
+    const nextProfile: ExtendedProfileData = {
+      ...profileExt,
       followedArtists: exists
-        ? prev.followedArtists.filter((a) => a.toLowerCase() !== clean.toLowerCase())
-        : [clean, ...prev.followedArtists],
-    }));
+        ? profileExt.followedArtists.filter((a) => a.toLowerCase() !== clean.toLowerCase())
+        : [clean, ...profileExt.followedArtists].slice(0, 60),
+    };
+    persistProfileExt(() => nextProfile);
+    syncPreferencesToCloud(nextProfile).catch((err) => {
+      showToast(normalizeErrorMessage(err, "Could not sync followed artist."), "error");
+    });
     showToast(exists ? `Unfollowed ${clean}` : `Following ${clean}`);
   };
 
@@ -362,14 +511,11 @@ export function ProfilePage() {
   };
 
   // Compute real music activity stats from LibraryContext
-  const { mostPlayedSongs, topArtists, totalMinutesListened } = useMemo(() => {
+  const { mostPlayedSongs, topArtists } = useMemo(() => {
     const songMap = new Map<string, { song: Song; plays: number }>();
     const artistCounts = new Map<string, { name: string; plays: number; coverUrl?: string }>();
-    let totalSec = 0;
 
     for (const entry of listeningHistory) {
-      totalSec += entry.song.duration && entry.song.duration > 0 ? entry.song.duration : 210;
-
       const existing = songMap.get(entry.song.id);
       if (existing) {
         existing.plays += 1;
@@ -399,7 +545,6 @@ export function ProfilePage() {
     return {
       mostPlayedSongs: sortedSongs,
       topArtists: sortedArtists,
-      totalMinutesListened: totalSec / 60,
     };
   }, [listeningHistory, verifiedArtistPortraits]);
 
@@ -482,7 +627,7 @@ export function ProfilePage() {
   }, [likedSongs, recentlyPlayed, profileExt.favoriteArtists, profileExt.followedArtists, verifiedArtistPortraits]);
 
   const effectiveDisplayName = profileExt.displayName || user?.name || "OVARA Listener";
-  const effectiveAvatar = profileExt.avatarUrl || user?.avatarUrl || firebaseUser?.photoURL || "";
+  const effectiveAvatar = profileExt.avatarUrl || "";
   const effectiveEmail = user?.email || "";
   const effectiveHandle = profileExt.username || deriveHandle(effectiveDisplayName, effectiveEmail);
   const mostPlayedQueue = useMemo(() => mostPlayedSongs.map((m) => m.song), [mostPlayedSongs]);
@@ -680,7 +825,7 @@ export function ProfilePage() {
             <Clock className="w-4 h-4 text-[#FF253A]" />
           </div>
           <p className="font-display text-2xl sm:text-3xl font-bold text-[#111111] dark:text-white mt-2 tabular-nums">
-            {formatListeningDuration(totalMinutesListened)}
+            {formatListeningDuration(totalListenedSeconds)}
           </p>
         </button>
       </section>
@@ -1264,10 +1409,14 @@ export function ProfilePage() {
                       checked={enabled}
                       onChange={(e) => {
                         const checked = e.target.checked;
-                        persistProfileExt((prev) => ({
-                          ...prev,
-                          notifications: { ...prev.notifications, [item.key]: checked },
-                        }));
+                        const nextProfile: ExtendedProfileData = {
+                          ...profileExt,
+                          notifications: { ...profileExt.notifications, [item.key]: checked },
+                        };
+                        persistProfileExt(() => nextProfile);
+                        syncPreferencesToCloud(nextProfile).catch((err) => {
+                          showToast(normalizeErrorMessage(err, "Could not sync notification setting."), "error");
+                        });
                         showToast("Notification preference saved");
                       }}
                       className="w-4 h-4 accent-[#FF1738] shrink-0"
@@ -1318,10 +1467,14 @@ export function ProfilePage() {
                       checked={enabled}
                       onChange={(e) => {
                         const checked = e.target.checked;
-                        persistProfileExt((prev) => ({
-                          ...prev,
-                          privacy: { ...prev.privacy, [item.key]: checked },
-                        }));
+                        const nextProfile: ExtendedProfileData = {
+                          ...profileExt,
+                          privacy: { ...profileExt.privacy, [item.key]: checked },
+                        };
+                        persistProfileExt(() => nextProfile);
+                        syncPreferencesToCloud(nextProfile).catch((err) => {
+                          showToast(normalizeErrorMessage(err, "Could not sync privacy setting."), "error");
+                        });
                         showToast("Privacy setting saved");
                       }}
                       className="w-4 h-4 accent-[#FF1738] shrink-0"
@@ -1446,6 +1599,145 @@ export function ProfilePage() {
                 </div>
               </div>
             )}
+
+            {firebaseUser && firebaseUser.email && (
+              <div className="pt-5 border-t border-black/[0.08] dark:border-white/[0.08] space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold text-[#111111] dark:text-white">
+                      Password &amp; Sign-In Methods
+                    </p>
+                    <p className="text-xs text-[#666666] dark:text-[#A1A1A1] mt-0.5">
+                      {hasPasswordProvider
+                        ? "Email & password login is enabled for this account."
+                        : "Currently signed in via Google only. Add a password to also sign in with your email or reset it later."}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {hasGoogleProvider && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.07] text-xs font-medium text-[#111111] dark:text-white">
+                        <Check className="w-3.5 h-3.5 text-emerald-500" />
+                        Google
+                      </span>
+                    )}
+                    {hasPasswordProvider && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.07] text-xs font-medium text-[#111111] dark:text-white">
+                        <Check className="w-3.5 h-3.5 text-emerald-500" />
+                        Email &amp; Password
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {!hasPasswordProvider ? (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setLinkPasswordError(null);
+                      clearAuthError();
+                      if (linkNewPassword.length < 8) {
+                        setLinkPasswordError("Password must be at least 8 characters.");
+                        return;
+                      }
+                      if (linkNewPassword !== linkConfirmPassword) {
+                        setLinkPasswordError("Passwords do not match.");
+                        return;
+                      }
+                      const ok = await linkEmailPassword(linkNewPassword);
+                      if (ok) {
+                        setPasswordJustLinked(true);
+                        setLinkNewPassword("");
+                        setLinkConfirmPassword("");
+                        showToast("Password login added to your account", "success");
+                      }
+                    }}
+                    className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
+                  >
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-[#666666] dark:text-[#A1A1A1]">
+                        New Password
+                      </span>
+                      <input
+                        type="password"
+                        value={linkNewPassword}
+                        onChange={(e) => {
+                          setLinkNewPassword(e.target.value);
+                          setLinkPasswordError(null);
+                          if (authError) clearAuthError();
+                        }}
+                        minLength={8}
+                        required
+                        placeholder="Min 8 characters"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F5F5] dark:bg-[#191919] border border-black/[0.09] dark:border-white/[0.1] text-sm text-[#111111] dark:text-white placeholder:text-[#8A8A8A] focus:outline-none focus:border-[#FF1738]"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-[#666666] dark:text-[#A1A1A1]">
+                        Confirm Password
+                      </span>
+                      <input
+                        type="password"
+                        value={linkConfirmPassword}
+                        onChange={(e) => {
+                          setLinkConfirmPassword(e.target.value);
+                          setLinkPasswordError(null);
+                          if (authError) clearAuthError();
+                        }}
+                        minLength={8}
+                        required
+                        placeholder="Repeat password"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F5F5] dark:bg-[#191919] border border-black/[0.09] dark:border-white/[0.1] text-sm text-[#111111] dark:text-white placeholder:text-[#8A8A8A] focus:outline-none focus:border-[#FF1738]"
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="inline-flex items-center justify-center gap-2 px-4 min-h-[42px] rounded-xl bg-[#FF1738] hover:bg-[#E5092B] disabled:opacity-60 text-white text-sm font-semibold whitespace-nowrap transition-colors"
+                    >
+                      <Lock className="w-4 h-4" />
+                      <span>{loading ? "Saving..." : "Add Password Login"}</span>
+                    </button>
+                    {(linkPasswordError || authError) && (
+                      <p className="sm:col-span-3 text-xs text-[#FF253A]">
+                        {normalizeErrorMessage(linkPasswordError || authError)}
+                      </p>
+                    )}
+                  </form>
+                ) : (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-[#F5F5F5] dark:bg-[#191919] border border-black/[0.06] dark:border-white/[0.08]">
+                    <div className="text-xs text-[#666666] dark:text-[#A1A1A1] space-y-1">
+                      <p className="text-sm font-medium text-[#111111] dark:text-white">
+                        Need to change your password?
+                      </p>
+                      <p>
+                        {profileResetSent
+                          ? `Reset email sent to ${firebaseUser.email}. Check Inbox, Spam, or Junk for noreply@gen-lang-client-0588448884.firebaseapp.com.`
+                          : `Send a password reset link to ${firebaseUser.email}.`}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={async () => {
+                        if (!firebaseUser.email) return;
+                        clearAuthError();
+                        const ok = await resetPassword(firebaseUser.email);
+                        if (ok) {
+                          setProfileResetSent(true);
+                          showToast("Password reset link requested", "success");
+                        } else if (authError) {
+                          showToast(normalizeErrorMessage(authError, "Could not send reset email."), "error");
+                        }
+                      }}
+                      className="inline-flex items-center gap-2 px-4 min-h-[40px] rounded-xl bg-black/[0.07] hover:bg-black/[0.12] text-[#111111] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] dark:text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      <span>{profileResetSent ? "Resend Reset Link" : "Send Password Reset Email"}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1474,7 +1766,61 @@ export function ProfilePage() {
             </div>
 
             <form onSubmit={handleSaveProfile} className="space-y-5">
-              {/* Avatar + Core Fields */}
+              {/* Photo Upload + Preview */}
+              <div className="flex flex-col sm:flex-row sm:items-center gap-4 p-4 rounded-2xl bg-[#F5F5F5] dark:bg-[#191919] border border-black/[0.08] dark:border-white/[0.08]">
+                <div className="relative w-20 h-20 rounded-full bg-[#E6E6E6] dark:bg-[#242424] border-2 border-[#FF1738]/45 flex items-center justify-center overflow-hidden shrink-0">
+                  {draftAvatarUrl ? (
+                    <img
+                      src={draftAvatarUrl}
+                      alt={draftName || "Profile photo"}
+                      className="w-full h-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <span className="font-display text-2xl font-bold text-[#111111] dark:text-white select-none">
+                      {(draftName || effectiveDisplayName || "O").slice(0, 1).toUpperCase()}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex-1 min-w-0 space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      ref={avatarFileInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      onChange={handleAvatarFileSelected}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingAvatar || savingProfile}
+                      onClick={() => avatarFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-xl bg-[#FF1738] hover:bg-[#E5092B] text-white text-xs font-semibold transition-colors disabled:opacity-60"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{uploadingAvatar ? "Processing..." : "Upload Photo"}</span>
+                    </button>
+
+                    {draftAvatarUrl && (
+                      <button
+                        type="button"
+                        disabled={uploadingAvatar || savingProfile}
+                        onClick={() => setDraftAvatarUrl("")}
+                        className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl bg-black/[0.06] hover:bg-black/[0.11] dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-[#444444] dark:text-[#CCCCCC] text-xs font-medium transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#666666] dark:text-[#A1A1A1]">
+                    JPG, PNG, WebP or GIF. Automatically cropped &amp; synced permanently across your devices.
+                  </p>
+                </div>
+              </div>
+
+              {/* Core Fields */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-[#666666] dark:text-[#A1A1A1] mb-1.5">
@@ -1485,6 +1831,7 @@ export function ProfilePage() {
                     value={draftName}
                     onChange={(e) => setDraftName(e.target.value)}
                     placeholder="Your display name"
+                    maxLength={80}
                     required
                     className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F5F5F5] dark:bg-[#191919] border border-black/[0.09] dark:border-white/[0.08] text-sm text-[#111111] dark:text-white placeholder:text-[#666666]/65 dark:placeholder:text-[#A1A1A1]/60 focus:outline-none focus:border-[#FF1738]"
                   />
@@ -1499,6 +1846,7 @@ export function ProfilePage() {
                     value={draftUsername}
                     onChange={(e) => setDraftUsername(e.target.value)}
                     placeholder="username"
+                    maxLength={40}
                     className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F5F5F5] dark:bg-[#191919] border border-black/[0.09] dark:border-white/[0.08] text-sm text-[#111111] dark:text-white placeholder:text-[#666666]/65 dark:placeholder:text-[#A1A1A1]/60 focus:outline-none focus:border-[#FF1738]"
                   />
                 </div>
@@ -1519,13 +1867,17 @@ export function ProfilePage() {
 
                 <div>
                   <label className="block text-xs font-medium text-[#666666] dark:text-[#A1A1A1] mb-1.5">
-                    Profile Picture URL
+                    Or Paste Image URL
                   </label>
                   <input
                     type="url"
-                    value={draftAvatarUrl}
+                    value={draftAvatarUrl.startsWith("data:image/") ? "" : draftAvatarUrl}
                     onChange={(e) => setDraftAvatarUrl(e.target.value)}
-                    placeholder="https://..."
+                    placeholder={
+                      draftAvatarUrl.startsWith("data:image/")
+                        ? "Uploaded photo active (paste URL to replace)"
+                        : "https://..."
+                    }
                     className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F5F5F5] dark:bg-[#191919] border border-black/[0.09] dark:border-white/[0.08] text-sm text-[#111111] dark:text-white placeholder:text-[#666666]/65 dark:placeholder:text-[#A1A1A1]/60 focus:outline-none focus:border-[#FF1738]"
                   />
                 </div>
@@ -1668,9 +2020,10 @@ export function ProfilePage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 min-h-[42px] rounded-xl bg-[#FF1738] hover:bg-[#D91028] text-sm font-semibold text-white transition-colors"
+                  disabled={savingProfile || uploadingAvatar}
+                  className="px-5 min-h-[42px] rounded-xl bg-[#FF1738] hover:bg-[#D91028] text-sm font-semibold text-white transition-colors disabled:opacity-60"
                 >
-                  Save Changes
+                  {savingProfile ? "Saving..." : "Save Changes"}
                 </button>
               </div>
             </form>

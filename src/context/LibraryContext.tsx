@@ -14,9 +14,11 @@ import {
   createPlaylistInFirestore,
   deleteLikedSong,
   deletePlaylistInFirestore,
+  incrementListeningTimeInFirestore,
   loadHistoryFromFirestore,
   loadLikedSongsFromFirestore,
   loadListeningEventsFromFirestore,
+  loadListeningStatsFromFirestore,
   loadPlaylistsFromFirestore,
   loadUnfoldedRecapsFromFirestore,
   markUnfoldedOpenedInFirestore,
@@ -53,6 +55,27 @@ const RECENT_KEY = "ovara_recently_played";
 const HISTORY_KEY = "ovara_listening_history";
 const SEARCH_HISTORY_KEY = "ovara_search_history";
 const USER_PLAYLISTS_KEY = "ovara_user_playlists";
+const TOTAL_LISTENED_KEY_PREFIX = "ovara_total_listened_sec_v1:";
+const PENDING_CLOUD_SEC_KEY_PREFIX = "ovara_pending_listen_sec_v1:";
+
+function readStoredNonNegInt(key: string): number {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return 0;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeStoredNonNegInt(key: string, value: number): void {
+  try {
+    localStorage.setItem(key, String(Math.max(0, Math.round(value))));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
 
 interface LibraryContextValue {
   likedSongs: Song[];
@@ -62,6 +85,7 @@ interface LibraryContextValue {
   userPlaylists: PlaylistMeta[];
   cloudSyncing: boolean;
   listeningEvents: ListeningEventRecord[];
+  totalListenedSeconds: number;
   unfoldedRecaps: Record<number, UnfoldedYearRecap>;
   availableUnfoldedYears: number[];
   activeUnfoldedYear: number;
@@ -69,6 +93,8 @@ interface LibraryContextValue {
   isLiked: (songId: string) => boolean;
   toggleLike: (song: Song) => boolean;
   recordPlayed: (song: Song) => void;
+  addListenedSeconds: (deltaSeconds: number, flushToCloud?: boolean) => void;
+  flushListenedToCloud: () => Promise<void>;
   clearRecentlyPlayed: () => void;
   addSearchHistory: (query: string) => void;
   clearSearchHistory: () => void;
@@ -132,6 +158,7 @@ function mergeDetailedListeningEvents(
 export function LibraryProvider({ children }: { children: React.ReactNode }) {
   const { authReady, firebaseUser } = useAuth();
   const cloudUid = authReady && firebaseUser?.emailVerified ? firebaseUser.uid : null;
+  const statsScopeId = firebaseUser?.uid || "guest";
   const unfoldedScopeId = cloudUid || "guest";
   const currentCalendarYear = new Date().getFullYear();
 
@@ -148,6 +175,9 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   );
   const [cloudSyncing, setCloudSyncing] = useState(false);
 
+  const [totalListenedSeconds, setTotalListenedSeconds] = useState<number>(() =>
+    readStoredNonNegInt(`${TOTAL_LISTENED_KEY_PREFIX}${firebaseUser?.uid || "guest"}`)
+  );
   const [listeningEvents, setListeningEvents] = useState<ListeningEventRecord[]>(() =>
     readStoredListeningEvents("guest")
   );
@@ -164,6 +194,17 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   creditsCacheRef.current = creditsCache;
   const lastSavedCloudRecapSigRef = useRef<Map<number, string>>(new Map());
   const enrichedSongIdsRef = useRef<Set<string>>(new Set());
+  const statsScopeIdRef = useRef(statsScopeId);
+  statsScopeIdRef.current = statsScopeId;
+  const cloudUidRef = useRef(cloudUid);
+  cloudUidRef.current = cloudUid;
+  const totalListenedRef = useRef(totalListenedSeconds);
+  totalListenedRef.current = totalListenedSeconds;
+  const pendingCloudDeltaRef = useRef<number>(
+    cloudUid ? readStoredNonNegInt(`${PENDING_CLOUD_SEC_KEY_PREFIX}${cloudUid}`) : 0
+  );
+  const cloudFlushInFlightRef = useRef<Promise<void> | null>(null);
+  const cloudFlushTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     localStorage.setItem(LIKED_KEY, JSON.stringify(likedSongs));
@@ -187,7 +228,87 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const prevCloudUidRef = useRef<string | null>(null);
 
-  // Hydrate library + listening events from Firestore when verified user signs in; purge on logout
+  // Switch per-user cumulative listening time cleanly when authenticated account changes
+  useEffect(() => {
+    const cachedTotal = readStoredNonNegInt(`${TOTAL_LISTENED_KEY_PREFIX}${statsScopeId}`);
+    setTotalListenedSeconds(cachedTotal);
+    totalListenedRef.current = cachedTotal;
+    pendingCloudDeltaRef.current = cloudUid
+      ? readStoredNonNegInt(`${PENDING_CLOUD_SEC_KEY_PREFIX}${cloudUid}`)
+      : 0;
+  }, [cloudUid, statsScopeId]);
+
+  const flushListenedToCloud = useCallback(async (baselineOverride = 0): Promise<void> => {
+    const uid = cloudUidRef.current;
+    if (!uid) return;
+
+    if (cloudFlushTimerRef.current !== null) {
+      window.clearTimeout(cloudFlushTimerRef.current);
+      cloudFlushTimerRef.current = null;
+    }
+
+    if (cloudFlushInFlightRef.current) {
+      await cloudFlushInFlightRef.current.catch(() => {});
+    }
+
+    const batchDelta = Math.max(0, Math.round(pendingCloudDeltaRef.current));
+    const safeBaseline = Math.max(0, Math.round(baselineOverride));
+    if (batchDelta <= 0 && safeBaseline <= 0) return;
+
+    const run = (async () => {
+      try {
+        await incrementListeningTimeInFirestore(uid, batchDelta, safeBaseline);
+        const remaining = Math.max(0, readStoredNonNegInt(`${PENDING_CLOUD_SEC_KEY_PREFIX}${uid}`) - batchDelta);
+        writeStoredNonNegInt(`${PENDING_CLOUD_SEC_KEY_PREFIX}${uid}`, remaining);
+        if (cloudUidRef.current === uid) {
+          pendingCloudDeltaRef.current = Math.max(0, pendingCloudDeltaRef.current - batchDelta);
+        }
+      } catch {
+        // Retain un-flushed delta in PENDING_CLOUD_SEC_KEY_PREFIX for next retry
+      } finally {
+        cloudFlushInFlightRef.current = null;
+      }
+    })();
+
+    cloudFlushInFlightRef.current = run;
+    await run;
+  }, []);
+
+  const addListenedSeconds = useCallback(
+    (deltaSeconds: number, flushImmediately = false) => {
+      const cleanDelta = Math.max(0, Math.round(deltaSeconds));
+      if (cleanDelta <= 0) {
+        if (flushImmediately && cloudUidRef.current && pendingCloudDeltaRef.current > 0) {
+          void flushListenedToCloud();
+        }
+        return;
+      }
+
+      const scope = statsScopeIdRef.current;
+      const nextTotal = totalListenedRef.current + cleanDelta;
+      totalListenedRef.current = nextTotal;
+      setTotalListenedSeconds(nextTotal);
+      writeStoredNonNegInt(`${TOTAL_LISTENED_KEY_PREFIX}${scope}`, nextTotal);
+
+      const uid = cloudUidRef.current;
+      if (!uid) return;
+
+      pendingCloudDeltaRef.current += cleanDelta;
+      writeStoredNonNegInt(`${PENDING_CLOUD_SEC_KEY_PREFIX}${uid}`, pendingCloudDeltaRef.current);
+
+      if (flushImmediately) {
+        void flushListenedToCloud();
+      } else if (cloudFlushTimerRef.current === null) {
+        cloudFlushTimerRef.current = window.setTimeout(() => {
+          cloudFlushTimerRef.current = null;
+          void flushListenedToCloud();
+        }, 12_000);
+      }
+    },
+    [flushListenedToCloud]
+  );
+
+  // Hydrate library + listening events + stats from Firestore when verified user signs in; purge on logout
   useEffect(() => {
     const prevUid = prevCloudUidRef.current;
     prevCloudUidRef.current = cloudUid;
@@ -228,8 +349,9 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       loadPlaylistsFromFirestore(cloudUid),
       loadListeningEventsFromFirestore(cloudUid).catch(() => []),
       loadUnfoldedRecapsFromFirestore(cloudUid).catch(() => []),
+      loadListeningStatsFromFirestore(cloudUid).catch(() => null),
     ])
-      .then(([cloudLiked, cloudHistory, cloudPlaylists, cloudEvents, cloudRecaps]) => {
+      .then(([cloudLiked, cloudHistory, cloudPlaylists, cloudEvents, cloudRecaps, cloudStatsSec]) => {
         if (cancelled) return;
         setLikedSongs(cloudLiked);
         setListeningHistory(cloudHistory);
@@ -251,6 +373,35 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         );
         writeStoredListeningEvents(cloudUid, mergedEvents);
         setListeningEvents(mergedEvents);
+
+        const queuedPending = Math.max(
+          pendingCloudDeltaRef.current,
+          readStoredNonNegInt(`${PENDING_CLOUD_SEC_KEY_PREFIX}${cloudUid}`)
+        );
+        pendingCloudDeltaRef.current = queuedPending;
+
+        if (cloudStatsSec !== null) {
+          const authoritativeTotal = cloudStatsSec + queuedPending;
+          totalListenedRef.current = authoritativeTotal;
+          setTotalListenedSeconds(authoritativeTotal);
+          writeStoredNonNegInt(`${TOTAL_LISTENED_KEY_PREFIX}${cloudUid}`, authoritativeTotal);
+          if (queuedPending > 0) {
+            void flushListenedToCloud();
+          }
+        } else {
+          // Migrate genuine tracked duration from verified listeningEvents only (never metadata durations)
+          const trackedEventsBaseline = cloudEvents.reduce(
+            (sum, ev) => sum + Math.max(0, Math.round(Number(ev.listenedSec || 0))),
+            0
+          );
+          const authoritativeTotal = trackedEventsBaseline + queuedPending;
+          totalListenedRef.current = authoritativeTotal;
+          setTotalListenedSeconds(authoritativeTotal);
+          writeStoredNonNegInt(`${TOTAL_LISTENED_KEY_PREFIX}${cloudUid}`, authoritativeTotal);
+          if (authoritativeTotal > 0) {
+            void flushListenedToCloud(trackedEventsBaseline);
+          }
+        }
 
         const metaMap: Record<number, { hasOpened: boolean }> = {};
         for (const r of cloudRecaps) {
@@ -276,7 +427,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [cloudUid]);
+  }, [cloudUid, flushListenedToCloud]);
 
   // Combine verified listening events + any uncaptured legacy playback history entries
   const combinedListeningEvents = useMemo(
@@ -619,6 +770,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         userPlaylists,
         cloudSyncing,
         listeningEvents: combinedListeningEvents,
+        totalListenedSeconds,
         unfoldedRecaps,
         availableUnfoldedYears,
         activeUnfoldedYear,
@@ -626,6 +778,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         isLiked,
         toggleLike,
         recordPlayed,
+        addListenedSeconds,
+        flushListenedToCloud,
         clearRecentlyPlayed,
         addSearchHistory,
         clearSearchHistory,

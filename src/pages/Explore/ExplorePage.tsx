@@ -13,6 +13,7 @@ import { Artwork } from "../../components/common/Artwork";
 import { ArtistAvatar } from "../../components/common/ArtistAvatar";
 import { EmptyState } from "../../components/common/EmptyState";
 import { SongCardSkeleton, TrackRowSkeleton } from "../../components/common/Skeletons";
+import { toRenderableText } from "../../utils/errorUtils";
 import type {
   Album,
   Artist,
@@ -556,7 +557,7 @@ export function ExplorePage() {
                       key={artist.id}
                       type="button"
                       onClick={() => setExploreQuery(artist.name)}
-                      className="p-3 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] text-center transition-[transform,background-color] duration-200 hover:-translate-y-0.5 shadow-xs dark:shadow-none"
+                      className="min-w-0 w-full overflow-hidden p-3 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] text-center transition-[transform,background-color] duration-200 hover:-translate-y-0.5 shadow-xs dark:shadow-none"
                     >
                       <ArtistAvatar
                         src={artist.profileImage || artist.coverUrl}
@@ -584,7 +585,7 @@ export function ExplorePage() {
                     <Link
                       key={album.id}
                       to={`/albums?album=${encodeURIComponent(album.id)}`}
-                      className="p-2.5 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] transition-[transform,background-color] duration-200 hover:-translate-y-0.5 shadow-xs dark:shadow-none"
+                      className="min-w-0 w-full overflow-hidden p-2.5 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] transition-[transform,background-color] duration-200 hover:-translate-y-0.5 shadow-xs dark:shadow-none"
                     >
                       <div className="aspect-square rounded-xl overflow-hidden mb-2.5 bg-[#EAEAEA] dark:bg-[#191919]">
                         <Artwork src={album.coverUrl} alt={album.title} className="w-full h-full" />
@@ -611,7 +612,7 @@ export function ExplorePage() {
                     <Link
                       key={pl.id}
                       to={`/playlists/${pl.slug}`}
-                      className="flex items-center gap-3 p-3 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] transition-colors shadow-xs dark:shadow-none"
+                      className="min-w-0 w-full overflow-hidden flex items-center gap-3 p-3 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] transition-colors shadow-xs dark:shadow-none"
                     >
                       <Artwork src={pl.coverUrl} alt={pl.title} className="w-12 h-12 rounded-xl shrink-0" />
                       <div className="min-w-0 flex-1">
@@ -955,7 +956,9 @@ export function ExplorePage() {
               viewMode === "grid" ? <SongCardSkeleton count={12} /> : <TrackRowSkeleton count={8} />
             ) : error ? (
               <div className="rounded-2xl bg-white dark:bg-[#121212] border border-black/[0.08] dark:border-white/[0.08] p-8 text-center shadow-xs dark:shadow-none">
-                <p className="text-sm text-[#666666] dark:text-[#A1A1A1] mb-4">{error}</p>
+                <p className="text-sm text-[#666666] dark:text-[#A1A1A1] mb-4">
+                  {toRenderableText(error, "Unable to load this category.")}
+                </p>
                 <button
                   type="button"
                   onClick={() => setSearchParams({ category: activeCategory })}

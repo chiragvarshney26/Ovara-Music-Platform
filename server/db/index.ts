@@ -64,6 +64,16 @@ export function getPool(): pg.Pool | null {
   return pool;
 }
 
+export async function closeDatabase(): Promise<void> {
+  const activePool = pool;
+  pool = null;
+  initialized = false;
+  initPromise = null;
+  if (activePool) {
+    await activePool.end().catch(() => {});
+  }
+}
+
 export async function initDatabase(): Promise<void> {
   if (!isDatabaseConfigured()) {
     lastDbError = null;

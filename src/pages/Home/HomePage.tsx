@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HomeHero } from "../../components/home/HomeHero";
 import { ContinueListeningRow } from "../../components/home/ContinueListeningRow";
 import { TopArtistsSection } from "../../components/home/TopArtistsSection";
@@ -19,15 +19,27 @@ import { extractApiError } from "../../services/api";
 import { musicService } from "../../services/musicService";
 import { playlistService } from "../../services/playlistService";
 import type { HomeFeedData, HomeMoodGenreItem, Song } from "../../types/music";
+import { toRenderableText } from "../../utils/errorUtils";
 
 const HOME_FEED_CACHE_PREFIX = "ovara_home_feed_cache_v1:";
+
+function isValidHomeFeed(value: unknown): value is HomeFeedData {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Partial<HomeFeedData>;
+  return Boolean(
+    v.hero &&
+      typeof v.hero === "object" &&
+      Array.isArray(v.topArtists) &&
+      Array.isArray(v.collections)
+  );
+}
 
 function readCachedHomeFeed(scopeId?: string): HomeFeedData | null {
   try {
     const raw = localStorage.getItem(`${HOME_FEED_CACHE_PREFIX}${scopeId || "guest"}`);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as HomeFeedData;
-    return parsed && parsed.hero ? parsed : null;
+    const parsed = JSON.parse(raw) as unknown;
+    return isValidHomeFeed(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -61,6 +73,7 @@ export function HomePage() {
   const { showToast } = useToast();
 
   const scopeKey = user?.id || "guest";
+  const prevScopeRef = useRef(scopeKey);
   const [feed, setFeed] = useState<HomeFeedData | null>(() => readCachedHomeFeed(scopeKey));
   const [loading, setLoading] = useState<boolean>(() => !readCachedHomeFeed(scopeKey));
   const [error, setError] = useState<string | null>(null);
@@ -103,7 +116,14 @@ export function HomePage() {
 
   useEffect(() => {
     const controller = new AbortController();
-    if (!feed) {
+    let hasCachedFeed = Boolean(feed);
+    if (prevScopeRef.current !== scopeKey) {
+      prevScopeRef.current = scopeKey;
+      const scopedCache = readCachedHomeFeed(scopeKey);
+      hasCachedFeed = Boolean(scopedCache);
+      setFeed(scopedCache);
+      setLoading(!scopedCache);
+    } else if (!feed) {
       setLoading(true);
     }
     setError(null);
@@ -120,12 +140,15 @@ export function HomePage() {
       })
       .then((data) => {
         if (!controller.signal.aborted) {
+          if (!isValidHomeFeed(data)) {
+            throw new Error("Unexpected response format from OVARA home feed.");
+          }
           setFeed(data);
           writeCachedHomeFeed(scopeKey, data);
         }
       })
       .catch((err) => {
-        if (!controller.signal.aborted && !feed) {
+        if (!controller.signal.aborted && !hasCachedFeed) {
           setError(extractApiError(err, "Unable to load your music discovery feed."));
         }
       })
@@ -163,16 +186,18 @@ export function HomePage() {
 
   const handleQuickPlayMood = useCallback(
     async (mood: HomeMoodGenreItem) => {
-      try {
-        const slug = mood.targetUrl.replace(/^\/playlists\//, "").trim();
-        const detail = await playlistService.getCuratedPlaylist(slug);
-        if (detail.songs.length > 0) {
-          setQueueAndPlay(detail.songs, 0);
-          showToast(`Playing ${detail.title}`, "success");
-          return;
+      if (mood.targetUrl.startsWith("/playlists/")) {
+        try {
+          const slug = mood.targetUrl.replace(/^\/playlists\//, "").trim();
+          const detail = await playlistService.getCuratedPlaylist(slug);
+          if (detail.songs.length > 0) {
+            setQueueAndPlay(detail.songs, 0);
+            showToast(`Playing ${detail.title}`, "success");
+            return;
+          }
+        } catch {
+          // Fallback to category query if playlist endpoint returns empty
         }
-      } catch {
-        // Fallback to category query if playlist endpoint returns empty
       }
       try {
         const catRes = await musicService.getByCategory(mood.id, 24, 1);
@@ -210,7 +235,9 @@ export function HomePage() {
             <h2 className="font-display text-lg font-semibold text-[#111111] dark:text-white">
               Discovery feed temporarily unavailable
             </h2>
-            <p className="text-sm text-[#666666] dark:text-[#999999]">{error}</p>
+            <p className="text-sm text-[#666666] dark:text-[#999999]">
+              {toRenderableText(error, "Unable to load your music discovery feed.")}
+            </p>
           </div>
           <button
             type="button"
@@ -233,7 +260,7 @@ export function HomePage() {
         userName={personalizedName}
         featuredTrack={feed.hero.featuredTrack}
         backingQueue={feed.hero.backingQueue}
-        reason={feed.hero.reason}
+        reason={toRenderableText(feed.hero.reason)}
         isPersonalized={feed.hero.isPersonalized}
       />
 

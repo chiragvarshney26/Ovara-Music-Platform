@@ -3,7 +3,7 @@
 ## Data Invariants
 1. **Default Deny**: Any path not explicitly matched is denied (`read, write: if false`).
 2. **PII Isolation**: User emails and plan metadata live exclusively in `/users/{userId}/private/{docId}`, readable only by `userId` owner or verified admin. No blanket reads exist on `/users`.
-3. **Owner-Scoped Library**: Liked songs, listening history, playlists, and playlist tracks require `request.auth.uid == userId`, verified email (`request.auth.token.email_verified == true`), and parent `/users/{userId}` existence on writes (Master Gate).
+3. **Owner-Scoped Library & Profile**: Liked songs, listening history, playlists, playlist tracks, extended profile preferences (`/users/{userId}/profile/preferences`), and cumulative listening stats (`/users/{userId}/stats/listening`) require `request.auth.uid == userId`, verified email (`request.auth.token.email_verified == true`), parent `/users/{userId}` existence on writes (Master Gate), and monotonic non-decreasing updates on `totalListenedSeconds`.
 4. **Catalog Integrity**: Only verified admins (`request.auth.token.email == 'chirag.varshney_cs24@gla.ac.in' && request.auth.token.email_verified == true` or existence of `/admins/{uid}`) may create, update, or delete `/songs/{songId}` and `/catalogMeta/{metaId}`.
 5. **Query Enforcement**: Every `allow list` validates `resource.data` directly (e.g., `resource.data.visibility == 'public'` for catalog reads, `resource.data.ownerId == request.auth.uid` for user subcollections).
 6. **Temporal & Immutability Integrity**: `createdAt`, `updatedAt`, `playedAt`, `addedAt`, and `lastSyncedAt` must equal `request.time`. Owner/UID/createdAt fields are immutable on update.

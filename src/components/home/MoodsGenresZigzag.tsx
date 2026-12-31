@@ -81,74 +81,83 @@ export const MoodsGenresZigzag = memo(function MoodsGenresZigzag({
               : "";
 
           return (
-            <Link
+            <div
               key={item.id}
-              to={item.targetUrl}
-              className={`ovara-tilt-card group relative overflow-hidden rounded-2xl border p-4 sm:p-5 flex flex-col justify-between transition-colors ${SPAN_CLASSES[item.size]} ${THEME_CLASSES[item.theme]} ${offsetClass}`}
+              className={`flex min-w-0 ${SPAN_CLASSES[item.size]} ${offsetClass}`}
             >
-              {/* Subtle angled cover art watermark on Black/Crimson surfaces */}
-              {item.coverUrl && !isWhite && (
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute -right-4 -bottom-4 w-28 h-28 sm:w-32 sm:h-32 rounded-xl overflow-hidden rotate-[12deg] opacity-20 group-hover:opacity-35 transition-opacity duration-300"
-                >
-                  <Artwork src={item.coverUrl} alt="" className="w-full h-full" />
+              <div
+                className={`ovara-tilt-card group relative w-full min-w-0 overflow-hidden rounded-2xl border p-4 sm:p-5 flex flex-col justify-between transition-colors ${THEME_CLASSES[item.theme]}`}
+              >
+                <Link
+                  to={item.targetUrl}
+                  aria-label={`Open ${item.label} mix`}
+                  className="absolute inset-0 z-10 rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF1738]"
+                />
+
+                {/* Subtle angled cover art watermark on Black/Crimson surfaces */}
+                {item.coverUrl && !isWhite && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -right-4 -bottom-4 w-28 h-28 sm:w-32 sm:h-32 rounded-xl overflow-hidden rotate-[12deg] opacity-20 group-hover:opacity-35 transition-opacity duration-300"
+                  >
+                    <Artwork src={item.coverUrl} alt="" className="w-full h-full" />
+                  </div>
+                )}
+
+                <div className="relative z-20 pointer-events-none flex items-start justify-between gap-2 min-w-0">
+                  <span
+                    className={`text-[11px] font-semibold uppercase tracking-[0.12em] tabular-nums truncate ${
+                      isWhite
+                        ? "text-[#080808]/60"
+                        : isCrimson
+                        ? "text-white/80"
+                        : "text-[#999999]"
+                    }`}
+                  >
+                    {item.trackCount} tracks
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={(e) => handlePlay(e, item)}
+                    aria-label={`Play ${item.label} mix`}
+                    className={`pointer-events-auto relative z-20 w-8 h-8 rounded-full flex items-center justify-center transition-transform duration-200 hover:scale-105 shrink-0 ${
+                      isWhite
+                        ? "bg-[#080808] text-white"
+                        : isCrimson
+                        ? "bg-white text-[#FF1738]"
+                        : "bg-white/[0.1] hover:bg-[#FF1738] text-white"
+                    }`}
+                  >
+                    {isBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                    )}
+                  </button>
                 </div>
-              )}
 
-              <div className="relative z-10 flex items-start justify-between gap-2">
-                <span
-                  className={`text-[11px] font-semibold uppercase tracking-[0.12em] tabular-nums ${
-                    isWhite
-                      ? "text-[#080808]/60"
-                      : isCrimson
-                      ? "text-white/80"
-                      : "text-[#999999]"
-                  }`}
-                >
-                  {item.trackCount} tracks
-                </span>
-
-                <button
-                  type="button"
-                  onClick={(e) => handlePlay(e, item)}
-                  aria-label={`Play ${item.label} mix`}
-                  className={`w-8 h-8 rounded-full flex items-center justify-center transition-transform duration-200 hover:scale-105 shrink-0 ${
-                    isWhite
-                      ? "bg-[#080808] text-white"
-                      : isCrimson
-                      ? "bg-white text-[#FF1738]"
-                      : "bg-white/[0.1] hover:bg-[#FF1738] text-white"
-                  }`}
-                >
-                  {isBusy ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                  )}
-                </button>
-              </div>
-
-              <div className="relative z-10 pt-4">
-                <div className="flex items-center gap-1.5">
-                  <h3 className="font-display text-lg sm:text-xl font-extrabold tracking-tight leading-none">
-                    {item.label}
-                  </h3>
-                  <ArrowUpRight className="w-4 h-4 opacity-0 group-hover:opacity-80 transition-opacity shrink-0" />
+                <div className="relative z-10 pointer-events-none pt-4 min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <h3 className="font-display text-lg sm:text-xl font-extrabold tracking-tight leading-none truncate">
+                      {item.label}
+                    </h3>
+                    <ArrowUpRight className="w-4 h-4 opacity-0 group-hover:opacity-80 transition-opacity shrink-0" />
+                  </div>
+                  <p
+                    className={`text-xs mt-1.5 line-clamp-1 ${
+                      isWhite
+                        ? "text-[#080808]/70"
+                        : isCrimson
+                        ? "text-white/85"
+                        : "text-[#999999]"
+                    }`}
+                  >
+                    {item.subtitle}
+                  </p>
                 </div>
-                <p
-                  className={`text-xs mt-1.5 line-clamp-1 ${
-                    isWhite
-                      ? "text-[#080808]/70"
-                      : isCrimson
-                      ? "text-white/85"
-                      : "text-[#999999]"
-                  }`}
-                >
-                  {item.subtitle}
-                </p>
               </div>
-            </Link>
+            </div>
           );
         })}
       </div>

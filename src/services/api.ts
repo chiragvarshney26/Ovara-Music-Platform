@@ -5,6 +5,7 @@ import {
   isLocalhostUrl,
   isRemoteFrontendOrigin,
 } from "../utils/format";
+import { isHtmlPayload, normalizeErrorMessage } from "../utils/errorUtils";
 
 /**
  * Centralized Axios API client for OVARA.
@@ -66,14 +67,36 @@ api.interceptors.request.use(async (config) => {
   return config;
 });
 
+api.interceptors.response.use((response) => {
+  const responseType = response.config?.responseType;
+  if (
+    responseType !== "blob" &&
+    responseType !== "arraybuffer" &&
+    isHtmlPayload(response.data)
+  ) {
+    throw new Error(
+      `API endpoint returned HTML instead of JSON (${getApiBaseUrl()}). Verify backend routing or VITE_API_BASE_URL.`
+    );
+  }
+  return response;
+});
+
 export function extractApiError(
   error: unknown,
   fallback = "Something went wrong. Please try again."
 ): string {
+  const safeFallback = normalizeErrorMessage(fallback, "Something went wrong. Please try again.");
+
   if (axios.isAxiosError(error)) {
-    const data = error.response?.data as { error?: string; message?: string } | undefined;
-    if (data?.error) return data.error;
-    if (data?.message) return data.message;
+    const rawData = error.response?.data;
+    if (isHtmlPayload(rawData)) {
+      return `The OVARA backend endpoint (${getApiBaseUrl()}) returned an HTML page instead of JSON. Verify your backend deployment or VITE_API_BASE_URL.`;
+    }
+
+    const bodyMessage = normalizeErrorMessage(rawData, "");
+    if (bodyMessage) {
+      return bodyMessage;
+    }
 
     if (error.code === "ECONNABORTED") {
       return "Request timed out while contacting the OVARA backend server.";
@@ -96,9 +119,15 @@ export function extractApiError(
     if (error.response.status === 401 || error.response.status === 403) {
       return `Backend rejected this request (HTTP ${error.response.status}). Check your authentication or API credentials.`;
     }
+    if (error.response.status === 429) {
+      return "Too many requests right now. Please wait a moment and try again.";
+    }
+    if (error.response.status >= 500) {
+      return `OVARA backend server encountered an error (HTTP ${error.response.status}). Please try again shortly.`;
+    }
   }
-  if (error instanceof Error) return error.message;
-  return fallback;
+
+  return normalizeErrorMessage(error, safeFallback);
 }
 
 export interface ConnectionTestResult {

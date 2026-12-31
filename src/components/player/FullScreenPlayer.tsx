@@ -612,7 +612,7 @@ export function FullScreenPlayer() {
 
                       <button
                         type="button"
-                        onClick={prevTrack}
+                        onClick={handleSkipPrev}
                         aria-label="Previous track"
                         className="w-11 h-11 flex items-center justify-center rounded-full text-[#111111] dark:text-white hover:opacity-75 active:scale-95 transition-all"
                       >
@@ -636,7 +636,7 @@ export function FullScreenPlayer() {
 
                       <button
                         type="button"
-                        onClick={nextTrack}
+                        onClick={handleSkipNext}
                         aria-label="Next track"
                         className="w-11 h-11 flex items-center justify-center rounded-full text-[#111111] dark:text-white hover:opacity-75 active:scale-95 transition-all"
                       >
@@ -741,7 +741,7 @@ export function FullScreenPlayer() {
 
                       <button
                         type="button"
-                        onClick={prevTrack}
+                        onClick={handleSkipPrev}
                         aria-label="Previous track"
                         className="w-10 h-10 flex items-center justify-center rounded-full text-[#111111] dark:text-white"
                       >
@@ -765,7 +765,7 @@ export function FullScreenPlayer() {
 
                       <button
                         type="button"
-                        onClick={nextTrack}
+                        onClick={handleSkipNext}
                         aria-label="Next track"
                         className="w-10 h-10 flex items-center justify-center rounded-full text-[#111111] dark:text-white"
                       >

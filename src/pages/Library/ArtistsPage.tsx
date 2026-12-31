@@ -172,7 +172,7 @@ export function ArtistsPage() {
                 key={artist.id}
                 type="button"
                 onClick={() => openArtist(artist)}
-                className="group p-4 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.07] dark:border-white/[0.06] hover:border-black/[0.15] dark:hover:border-white/[0.14] text-center transition-colors shadow-xs dark:shadow-none"
+                className="group min-w-0 w-full overflow-hidden p-4 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.07] dark:border-white/[0.06] hover:border-black/[0.15] dark:hover:border-white/[0.14] text-center transition-colors shadow-xs dark:shadow-none"
               >
                 <ArtistAvatar
                   src={artist.profileImage || artist.coverUrl}

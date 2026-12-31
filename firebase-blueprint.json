@@ -64,6 +64,78 @@
       },
       "required": ["uid", "email", "plan", "updatedAt"]
     },
+    "UserProfilePreferences": {
+      "title": "UserProfilePreferences",
+      "description": "User-owned permanent profile details, uploaded/linked avatar, taste preferences, notifications, and privacy settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9._]*$"
+        },
+        "bio": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 65000
+        },
+        "favoriteArtists": {
+          "type": "array"
+        },
+        "preferredGenres": {
+          "type": "array"
+        },
+        "preferredLanguages": {
+          "type": "array"
+        },
+        "followedArtists": {
+          "type": "array"
+        },
+        "notifications": {
+          "type": "object"
+        },
+        "privacy": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "username",
+        "bio",
+        "avatarUrl",
+        "favoriteArtists",
+        "preferredGenres",
+        "preferredLanguages",
+        "followedArtists",
+        "notifications",
+        "privacy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "CatalogSong": {
       "title": "CatalogSong",
       "description": "Verified music catalog entry synced from authorized providers (Jamendo, YouTube Data API v3, iTunes India, Spotify metadata).",
@@ -782,6 +854,31 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "UserListeningStats": {
+      "title": "UserListeningStats",
+      "description": "Cumulative actual playback listening time in seconds for an authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "totalListenedSeconds": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "totalListenedSeconds", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -804,6 +901,14 @@
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivate" },
       "description": "Isolated private PII (email, plan) accessible only to the owning user or admin."
+    },
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/UserProfilePreferences" },
+      "description": "User-scoped extended profile preferences, display name, bio, uploaded avatar, and privacy/notification settings."
+    },
+    "/users/{userId}/stats/{statId}": {
+      "schema": { "$ref": "#/entities/UserListeningStats" },
+      "description": "User-scoped cumulative listening statistics (actual played duration in seconds)."
     },
     "/users/{userId}/likedSongs/{songId}": {
       "schema": { "$ref": "#/entities/LikedSong" },

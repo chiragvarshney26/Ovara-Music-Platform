@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useState } from "react";
+import { normalizeErrorMessage } from "../utils/errorUtils";
 
 export type ToastTone = "default" | "success" | "error";
 
@@ -10,7 +11,7 @@ export interface ToastItem {
 
 interface ToastContextValue {
   toasts: ToastItem[];
-  showToast: (message: string, tone?: ToastTone) => void;
+  showToast: (message: unknown, tone?: ToastTone) => void;
   dismissToast: (id: string) => void;
 }
 
@@ -24,9 +25,14 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const showToast = useCallback(
-    (message: string, tone: ToastTone = "default") => {
+    (message: unknown, tone: ToastTone = "default") => {
+      const safeMessage = normalizeErrorMessage(
+        message,
+        tone === "error" ? "Something went wrong. Please try again." : ""
+      );
+      if (!safeMessage) return;
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
+      setToasts((prev) => [...prev.slice(-2), { id, message: safeMessage, tone }]);
       window.setTimeout(() => {
         dismissToast(id);
       }, 3200);

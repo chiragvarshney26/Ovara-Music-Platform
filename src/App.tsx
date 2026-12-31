@@ -14,6 +14,7 @@ import { MobileBottomNav } from "./components/navigation/MobileBottomNav";
 import { MobileDrawer } from "./components/navigation/MobileDrawer";
 import { MobileMiniPlayer } from "./components/player/MobileMiniPlayer";
 import { ToastContainer } from "./components/common/ToastContainer";
+import { ContactModal } from "./components/common/ContactModal";
 import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { IntroSplash } from "./components/common/IntroSplash";
 
@@ -128,12 +129,14 @@ function AppShell() {
   const prefersReducedMotion = useReducedMotion();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [contactModalOpen, setContactModalOpen] = useState(false);
 
   const isAuthRoute =
     location.pathname === "/login" ||
     location.pathname === "/signup" ||
     location.pathname === "/register" ||
-    location.pathname === "/forgot-password";
+    location.pathname === "/forgot-password" ||
+    location.pathname === "/auth/action";
 
   const isUnfoldedRoute =
     location.pathname === "/unfolded" || location.pathname.startsWith("/unfolded/");
@@ -148,6 +151,7 @@ function AppShell() {
               <Route path="/signup" element={<AuthPage initialMode="signup" />} />
               <Route path="/register" element={<Navigate to="/signup" replace />} />
               <Route path="/forgot-password" element={<AuthPage initialMode="forgot" />} />
+              <Route path="/auth/action" element={<AuthPage initialMode="action" />} />
               <Route path="*" element={<Navigate to="/login" replace />} />
             </Routes>
           </Suspense>
@@ -179,16 +183,18 @@ function AppShell() {
       <DesktopSidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
+        onOpenContact={() => setContactModalOpen(true)}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
         <MobileHeader onOpenDrawer={() => setMobileDrawerOpen(true)} />
 
-        <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 sm:pt-7 pb-[150px] lg:pb-[104px]">
+        <main className="flex-1 min-w-0 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 sm:pt-7 pb-[150px] lg:pb-[104px] overflow-x-clip">
           <ErrorBoundary>
             <AnimatePresence mode="wait">
               <motion.div
                 key={location.pathname}
+                className="min-w-0 w-full"
                 initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={prefersReducedMotion ? { opacity: 1 } : { opacity: 0 }}
@@ -275,7 +281,11 @@ function AppShell() {
       </div>
 
       {/* Navigation & Player Overlays */}
-      <MobileDrawer open={mobileDrawerOpen} onClose={() => setMobileDrawerOpen(false)} />
+      <MobileDrawer
+        open={mobileDrawerOpen}
+        onClose={() => setMobileDrawerOpen(false)}
+        onOpenContact={() => setContactModalOpen(true)}
+      />
       <MobileMiniPlayer />
       <MobileBottomNav />
       <Suspense fallback={null}>
@@ -284,6 +294,7 @@ function AppShell() {
         <AddToPlaylistModal />
         <TrackInfoModal />
       </Suspense>
+      <ContactModal open={contactModalOpen} onClose={() => setContactModalOpen(false)} />
       <ToastContainer />
       <IntroSplash />
     </div>

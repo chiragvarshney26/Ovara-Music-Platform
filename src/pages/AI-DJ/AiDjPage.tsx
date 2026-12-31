@@ -40,6 +40,7 @@ import { ArtistAvatar } from "../../components/common/ArtistAvatar";
 import { TrackOptionsMenu } from "../../components/common/TrackOptionsMenu";
 import { LiveDjConsole } from "../../components/dj/LiveDjConsole";
 import { formatTime } from "../../utils/format";
+import { toRenderableText } from "../../utils/errorUtils";
 
 const DJ_SESSION_STORAGE_KEY = "ovara_ai_dj_session_v2";
 const QUEUE_WAVEFORM_BARS = 56;
@@ -390,13 +391,14 @@ export function AiDjPage() {
 
   const syncAudioUpcomingAfterSessionEdit = useCallback(
     (updatedTracks: Song[], pivotId?: string) => {
-      if (!currentTrack) return;
-      const pivotIdx = updatedTracks.findIndex((t) => t.id === (pivotId || currentTrack.id));
+      const targetId = pivotId || currentTrackIdRef.current;
+      if (!targetId) return;
+      const pivotIdx = updatedTracks.findIndex((t) => t.id === targetId);
       if (pivotIdx >= 0) {
         replaceUpcomingQueue(updatedTracks.slice(pivotIdx + 1));
       }
     },
-    [currentTrack, replaceUpcomingQueue]
+    [replaceUpcomingQueue]
   );
 
   const handleRegenerateUpcoming = useCallback(async () => {
@@ -583,9 +585,10 @@ export function AiDjPage() {
           playBestSection: true,
         })
         .then(({ analysis, window: win }) => {
-          setSession((prev) => {
-            if (!prev) return prev;
-            const enrichedTracks = prev.tracks.map((t) =>
+          const prevSess = sessionRef.current;
+          if (!prevSess) return;
+          const applyAnalysis = (tracks: Song[]) =>
+            tracks.map((t) =>
               t.id === song.id
                 ? {
                     ...t,
@@ -609,9 +612,12 @@ export function AiDjPage() {
                   }
                 : t
             );
-            syncAudioUpcomingAfterSessionEdit(enrichedTracks);
-            return { ...prev, tracks: enrichedTracks };
+          const enrichedSnapshot = applyAnalysis(prevSess.tracks);
+          setSession((prev) => {
+            if (!prev) return prev;
+            return { ...prev, tracks: applyAnalysis(prev.tracks) };
           });
+          syncAudioUpcomingAfterSessionEdit(enrichedSnapshot);
         })
         .catch(() => {});
     },
@@ -1253,7 +1259,9 @@ export function AiDjPage() {
           <AlertCircle className="w-5 h-5 text-[#FF1738] shrink-0 mt-0.5" />
           <div className="flex-1">
             <p className="font-semibold">Could not start mix</p>
-            <p className="text-xs text-[#666666] dark:text-[#A1A1A1] mt-1 leading-relaxed">{sessionError}</p>
+            <p className="text-xs text-[#666666] dark:text-[#A1A1A1] mt-1 leading-relaxed">
+              {toRenderableText(sessionError, "Could not prepare DJ session queue.")}
+            </p>
           </div>
         </div>
       )}
@@ -1638,7 +1646,7 @@ export function AiDjPage() {
             </div>
           ) : nextError ? (
             <div className="p-4 rounded-2xl bg-[#FFF2F4] dark:bg-[#1a0f11] border border-[#FF1738]/40 text-xs text-[#666666] dark:text-[#A1A1A1]">
-              {nextError}
+              {toRenderableText(nextError, "Could not fetch next-song recommendations.")}
             </div>
           ) : (
             <div
@@ -1664,9 +1672,9 @@ export function AiDjPage() {
                       {typeof song.bpm === "number" && song.bpm > 0 ? ` · ${song.bpm} BPM` : ""}
                       {` · ${formatTime(song.duration)}`}
                     </p>
-                    {song.reason && (
+                    {toRenderableText(song.reason) && (
                       <p className="text-xs text-[#777777] dark:text-[#A1A1A1]/80 mt-1 line-clamp-1">
-                        {song.reason}
+                        {toRenderableText(song.reason)}
                       </p>
                     )}
                   </div>

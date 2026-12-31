@@ -165,7 +165,7 @@ export function AlbumsPage() {
               key={album.id}
               type="button"
               onClick={() => openAlbum(album)}
-              className="group text-left p-2.5 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.07] dark:border-white/[0.06] hover:border-black/[0.15] dark:hover:border-white/[0.14] transition-colors shadow-xs dark:shadow-none"
+              className="group min-w-0 w-full overflow-hidden text-left p-2.5 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.07] dark:border-white/[0.06] hover:border-black/[0.15] dark:hover:border-white/[0.14] transition-colors shadow-xs dark:shadow-none"
             >
               <div className="aspect-square rounded-xl overflow-hidden bg-[#EAEAEA] dark:bg-[#191919] mb-3">
                 <Artwork

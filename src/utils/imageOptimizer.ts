@@ -1,4 +1,27 @@
 // Client-side responsive image optimizer, format adapter, and loaded-URL memory cache.
+import { buildApiAssetUrl } from "./format";
+
+const IMAGEKIT_ENDPOINT = String(import.meta.env.VITE_IMAGEKIT_URL_ENDPOINT || "")
+  .trim()
+  .replace(/\/+$/, "");
+
+function isImageKitAssetUrl(url: string): boolean {
+  if (IMAGEKIT_ENDPOINT && url.startsWith(IMAGEKIT_ENDPOINT)) return true;
+  return /^https:\/\/ik\.imagekit\.io\//i.test(url);
+}
+
+function buildImageKitTransformUrl(url: string, width: number, portrait = false): string {
+  try {
+    const parsed = new URL(url);
+    const tr = portrait
+      ? `w-${width},h-${width},c-at_max,fo-face,f-auto,q-82`
+      : `w-${width},c-at_max,f-auto,q-82`;
+    parsed.searchParams.set("tr", tr);
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
 
 const loadedImageUrlCache = new Set<string>();
 const MAX_LOADED_CACHE_SIZE = 800;
@@ -99,12 +122,20 @@ export function getOptimizedPortraitSources(
     };
   }
 
+  if (isImageKitAssetUrl(url)) {
+    const w = snapPortraitWidth(targetDisplayPx);
+    return {
+      src: buildImageKitTransformUrl(url, w, true),
+      srcSet: `${buildImageKitTransformUrl(url, 96, true)} 96w, ${buildImageKitTransformUrl(url, 180, true)} 180w, ${buildImageKitTransformUrl(url, 384, true)} 384w`,
+    };
+  }
+
   if (shouldProxyForOptimization(url)) {
     const w = targetDisplayPx <= 96 ? 96 : targetDisplayPx <= 200 ? 180 : 320;
     const encoded = encodeURIComponent(url);
     return {
-      src: `/api/media/img?url=${encoded}&w=${w}&mode=portrait`,
-      srcSet: `/api/media/img?url=${encoded}&w=96&mode=portrait 96w, /api/media/img?url=${encoded}&w=180&mode=portrait 180w, /api/media/img?url=${encoded}&w=320&mode=portrait 320w`,
+      src: buildApiAssetUrl(`/media/img?url=${encoded}&w=${w}&mode=portrait`),
+      srcSet: `${buildApiAssetUrl(`/media/img?url=${encoded}&w=96&mode=portrait`)} 96w, ${buildApiAssetUrl(`/media/img?url=${encoded}&w=180&mode=portrait`)} 180w, ${buildApiAssetUrl(`/media/img?url=${encoded}&w=320&mode=portrait`)} 320w`,
     };
   }
 
@@ -141,12 +172,20 @@ export function getOptimizedArtworkSources(
     return { src: rewriteYouTubeThumb(url, targetDisplayPx) };
   }
 
+  if (isImageKitAssetUrl(url)) {
+    const w = snapArtworkWidth(targetDisplayPx);
+    return {
+      src: buildImageKitTransformUrl(url, w, false),
+      srcSet: `${buildImageKitTransformUrl(url, 180, false)} 180w, ${buildImageKitTransformUrl(url, 320, false)} 320w, ${buildImageKitTransformUrl(url, 512, false)} 512w`,
+    };
+  }
+
   if (shouldProxyForOptimization(url)) {
     const w = snapArtworkWidth(targetDisplayPx);
     const encoded = encodeURIComponent(url);
     return {
-      src: `/api/media/img?url=${encoded}&w=${w}`,
-      srcSet: `/api/media/img?url=${encoded}&w=180 180w, /api/media/img?url=${encoded}&w=320 320w, /api/media/img?url=${encoded}&w=512 512w`,
+      src: buildApiAssetUrl(`/media/img?url=${encoded}&w=${w}`),
+      srcSet: `${buildApiAssetUrl(`/media/img?url=${encoded}&w=180`)} 180w, ${buildApiAssetUrl(`/media/img?url=${encoded}&w=320`)} 320w, ${buildApiAssetUrl(`/media/img?url=${encoded}&w=512`)} 512w`,
     };
   }
 

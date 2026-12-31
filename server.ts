@@ -18,7 +18,14 @@ import {
 } from "./server/providers/providerRegistry.ts";
 import { SpotifyApiError } from "./server/providers/spotifyProvider.ts";
 import type { ProviderId, SongDTO } from "./server/providers/types.ts";
-import { checkDbHealth, initDatabase, isDatabaseConfigured, upsertSongs } from "./server/db/index.ts";
+import {
+  checkDbHealth,
+  closeDatabase,
+  initDatabase,
+  isDatabaseConfigured,
+  isDatabaseReady,
+  upsertSongs,
+} from "./server/db/index.ts";
 import { createAccountRouter } from "./server/routes/accountRoutes.ts";
 import { createRateLimiter } from "./server/middleware/rateLimit.ts";
 import {
@@ -67,6 +74,7 @@ import {
   getDiscoveryStatus,
   runAutomatedCronTask,
   startAutomatedDiscoveryScheduler,
+  stopAutomatedDiscoveryScheduler,
   type CronTaskParam,
 } from "./server/services/autoDiscoveryScheduler.ts";
 import {
@@ -78,6 +86,7 @@ import {
   matchesSelectedArtists,
   resolveQueriesLocalFirst,
   warmRecommendationIndexes,
+  type RecommendationWeights,
 } from "./server/services/recommendationEngine.ts";
 import {
   generateDjSessionPlan,
@@ -125,6 +134,12 @@ import {
   getOptimizedRemoteImage,
   snapWidth,
 } from "./server/services/imageProxyService.ts";
+import {
+  getImageKitAuthParams,
+  getImageKitStatus,
+  isImageKitConfigured,
+  uploadAvatarToImageKit,
+} from "./server/services/imagekitService.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -147,13 +162,19 @@ function buildAllowedOrigins(): Set<string> {
         "http://127.0.0.1:5173",
       ];
 
-  const fromEnv = (process.env.ALLOWED_ORIGINS || "")
+  const fromEnv = [
+    process.env.ALLOWED_ORIGINS || "",
+    process.env.CORS_ORIGINS || "",
+  ]
+    .join(",")
     .split(",")
     .map((o) => o.trim().replace(/\/+$/, ""))
     .filter((o) => o && o !== "*");
 
   const candidateHosts = [
     process.env.APP_URL,
+    process.env.FRONTEND_URL,
+    process.env.VERCEL_FRONTEND_URL,
     process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "",
     process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : "",
     process.env.VERCEL_PROJECT_PRODUCTION_URL
@@ -167,10 +188,15 @@ function buildAllowedOrigins(): Set<string> {
 }
 
 const ALLOWED_ORIGINS = buildAllowedOrigins();
+const ALLOW_VERCEL_PREVIEWS = process.env.CORS_ALLOW_VERCEL_PREVIEWS === "true";
 
 function isOriginAllowed(origin: string, reqHost?: string): boolean {
   const normalized = origin.replace(/\/+$/, "");
   if (ALLOWED_ORIGINS.has(normalized)) return true;
+
+  if (ALLOW_VERCEL_PREVIEWS && /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(normalized)) {
+    return true;
+  }
 
   // Same-origin match against request Host header (covers preview & Vercel deployment host safely)
   if (reqHost) {
@@ -207,7 +233,7 @@ function corsMiddleware(req: Request, res: Response, next: NextFunction) {
     res.setHeader("Vary", "Origin");
     res.setHeader("Access-Control-Allow-Credentials", "true");
     res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, X-Requested-With");
     res.setHeader("Access-Control-Max-Age", "600");
   }
 
@@ -573,6 +599,41 @@ function parseProviderParam(raw: unknown): ProviderId | "all" {
   return "all";
 }
 
+function safeErrorMessage(err: unknown, fallback: string): string {
+  return !IS_PROD && err instanceof Error && err.message ? err.message : fallback;
+}
+
+function clampStringList(raw: unknown, maxItems = 100, maxItemLen = 128): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, maxItems)
+    .map((v) => String(v ?? "").trim().slice(0, maxItemLen))
+    .filter(Boolean);
+}
+
+const ALLOWED_WEIGHT_KEYS: Array<keyof RecommendationWeights> = [
+  "sameSinger",
+  "sameDecade",
+  "sameGenreMood",
+  "similarBpmEnergy",
+  "similarArtists",
+];
+
+function parseFiniteWeights(raw: unknown): Partial<RecommendationWeights> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: Partial<RecommendationWeights> = {};
+  let hasAny = false;
+  for (const key of ALLOWED_WEIGHT_KEYS) {
+    const val = src[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      out[key] = Math.max(-5, Math.min(5, val));
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
 function createApiRouter(): Router {
   const router = Router();
 
@@ -608,9 +669,15 @@ function createApiRouter(): Router {
     const statuses = getProviderStatuses();
     res.json({
       ok: true,
+      status: "ok",
       service: "ovara-api",
+      environment: IS_PROD ? "production" : "development",
+      uptimeSec: Math.round(process.uptime()),
       apiVersions: ["/api", "/api/v1"],
       aiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      postgresConfigured: isDatabaseConfigured(),
+      postgresReady: isDatabaseReady(),
+      imagekitConfigured: isImageKitConfigured(),
       providers: statuses.filter((s) => s.configured).map((s) => s.id),
     });
   });
@@ -631,6 +698,9 @@ function createApiRouter(): Router {
         playbackType,
       })),
       aiDjConfigured: Boolean(process.env.GEMINI_API_KEY),
+      postgresConfigured: isDatabaseConfigured(),
+      postgresReady: isDatabaseReady(),
+      imagekitConfigured: isImageKitConfigured(),
     });
   });
 
@@ -696,7 +766,7 @@ function createApiRouter(): Router {
       });
       res.json(result);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to query catalog" });
+      res.status(500).json({ error: safeErrorMessage(err, "Failed to query catalog") });
     }
   });
 
@@ -807,7 +877,7 @@ function createApiRouter(): Router {
     } catch (err) {
       if (err instanceof SpotifyApiError) {
         res.status(err.statusCode).json({
-          error: err.message,
+          error: safeErrorMessage(err, "Spotify catalogue request failed"),
           provider: "spotify",
           errorType: err.errorType,
           endpoint: err.endpoint,
@@ -815,7 +885,7 @@ function createApiRouter(): Router {
         });
         return;
       }
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to query catalogue" });
+      res.status(502).json({ error: safeErrorMessage(err, "Failed to query catalogue") });
     }
   });
 
@@ -873,7 +943,7 @@ function createApiRouter(): Router {
     } catch (err) {
       if (err instanceof SpotifyApiError) {
         res.status(err.statusCode).json({
-          error: err.message,
+          error: safeErrorMessage(err, "Spotify search request failed"),
           provider: "spotify",
           errorType: err.errorType,
           endpoint: err.endpoint,
@@ -881,7 +951,7 @@ function createApiRouter(): Router {
         });
         return;
       }
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to search catalog" });
+      res.status(502).json({ error: safeErrorMessage(err, "Failed to search catalog") });
     }
   });
 
@@ -925,7 +995,7 @@ function createApiRouter(): Router {
       }
       res.json({ song });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to load song metadata" });
+      res.status(502).json({ error: safeErrorMessage(err, "Failed to load song metadata") });
     }
   });
 
@@ -978,7 +1048,7 @@ function createApiRouter(): Router {
       res.json(resolved);
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : "Failed to resolve playback source",
+        error: safeErrorMessage(err, "Failed to resolve playback source"),
       });
     }
   });
@@ -1068,7 +1138,7 @@ function createApiRouter(): Router {
       });
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : "Failed to recover playback source",
+        error: safeErrorMessage(err, "Failed to recover playback source"),
       });
     }
   });
@@ -1076,20 +1146,20 @@ function createApiRouter(): Router {
   // Real-time synchronized LRC / plain lyrics endpoint (version- & duration-verified)
   const handleLyricsRequest = async (req: Request, res: Response) => {
     try {
-      const trackId = String(req.query.trackId || "").trim() || undefined;
-      const title = String(req.query.title || "").trim() || undefined;
-      const artist = String(req.query.artist || "").trim() || undefined;
-      const album = String(req.query.album || "").trim() || undefined;
-      const language = String(req.query.language || "").trim() || undefined;
-      const isrc = String(req.query.isrc || "").trim() || undefined;
-      const youtubeVideoId = String(req.query.youtubeVideoId || "").trim() || undefined;
-      const audioVersionId = String(req.query.audioVersionId || "").trim() || undefined;
-      const playbackSource = String(req.query.playbackSource || "").trim() || undefined;
-      const audioUrl = String(req.query.audioUrl || "").trim() || undefined;
+      const trackId = String(req.query.trackId || "").trim().slice(0, 128) || undefined;
+      const title = String(req.query.title || "").trim().slice(0, 200) || undefined;
+      const artist = String(req.query.artist || "").trim().slice(0, 200) || undefined;
+      const album = String(req.query.album || "").trim().slice(0, 200) || undefined;
+      const language = String(req.query.language || "").trim().slice(0, 40) || undefined;
+      const isrc = String(req.query.isrc || "").trim().slice(0, 32) || undefined;
+      const youtubeVideoId = String(req.query.youtubeVideoId || "").trim().slice(0, 64) || undefined;
+      const audioVersionId = String(req.query.audioVersionId || "").trim().slice(0, 128) || undefined;
+      const playbackSource = String(req.query.playbackSource || "").trim().slice(0, 40) || undefined;
+      const audioUrl = String(req.query.audioUrl || "").trim().slice(0, 500) || undefined;
       const isPreviewOnly =
         req.query.isPreviewOnly === "true" || req.query.isPreviewOnly === "1";
       const rawDur = Number(req.query.duration);
-      const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined;
+      const durationSec = Number.isFinite(rawDur) && rawDur > 0 && rawDur < 86400 ? rawDur : undefined;
 
       if (!trackId && !title) {
         res.status(400).json({ error: "Either trackId or title is required" });
@@ -1116,7 +1186,7 @@ function createApiRouter(): Router {
       res.json(lyrics);
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : "Failed to look up lyrics",
+        error: safeErrorMessage(err, "Failed to look up lyrics"),
       });
     }
   };
@@ -1242,7 +1312,7 @@ function createApiRouter(): Router {
         songs: result.songs,
       });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to load category" });
+      res.status(502).json({ error: safeErrorMessage(err, "Failed to load category") });
     }
   });
 
@@ -1251,7 +1321,7 @@ function createApiRouter(): Router {
       const feed = await buildHomeFeed({});
       res.json(feed);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to build home feed" });
+      res.status(500).json({ error: safeErrorMessage(err, "Failed to build home feed") });
     }
   });
 
@@ -1273,7 +1343,7 @@ function createApiRouter(): Router {
       });
       res.json(feed);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to build personalized home feed" });
+      res.status(500).json({ error: safeErrorMessage(err, "Failed to build personalized home feed") });
     }
   });
 
@@ -1291,7 +1361,7 @@ function createApiRouter(): Router {
       const radio = buildArtistRadio(artistName, excludeIds, limit);
       res.json(radio);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to generate artist radio" });
+      res.status(500).json({ error: safeErrorMessage(err, "Failed to generate artist radio") });
     }
   });
 
@@ -1312,7 +1382,7 @@ function createApiRouter(): Router {
         rankingNote: homeBlock.rankingNote,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load movie soundtracks" });
+      res.status(500).json({ error: safeErrorMessage(err, "Failed to load movie soundtracks") });
     }
   });
 
@@ -1320,7 +1390,7 @@ function createApiRouter(): Router {
     try {
       res.json(auditMovieSoundtrackCollections());
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to audit soundtracks" });
+      res.status(500).json({ error: safeErrorMessage(err, "Failed to audit soundtracks") });
     }
   });
 
@@ -1328,40 +1398,50 @@ function createApiRouter(): Router {
     try {
       res.json(getSoundtrackPlaybackAudit());
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to audit soundtrack playback" });
+      res.status(500).json({ error: safeErrorMessage(err, "Failed to audit soundtrack playback") });
     }
   });
 
-  router.post("/music/soundtracks/resolve-playback", playbackLimiter, async (req: Request, res: Response) => {
-    try {
-      const body = (req.body || {}) as {
-        maxYouTubeLookups?: number;
-        priorityOnly?: boolean;
-        skipLiveYouTube?: boolean;
-      };
-      const maxYouTubeLookups = Math.min(Math.max(0, Number(body.maxYouTubeLookups ?? 20) || 0), 80);
-      const result = await upgradeMovieSoundtrackPlayback({
-        maxYouTubeLookups,
-        priorityOnly: Boolean(body.priorityOnly),
-        skipLiveYouTube: Boolean(body.skipLiveYouTube),
-      });
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to upgrade soundtrack playback" });
+  router.post(
+    "/music/soundtracks/resolve-playback",
+    requireFirebaseAuth,
+    playbackLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const body = (req.body || {}) as {
+          maxYouTubeLookups?: number;
+          priorityOnly?: boolean;
+          skipLiveYouTube?: boolean;
+        };
+        const maxYouTubeLookups = Math.min(Math.max(0, Number(body.maxYouTubeLookups ?? 20) || 0), 80);
+        const result = await upgradeMovieSoundtrackPlayback({
+          maxYouTubeLookups,
+          priorityOnly: Boolean(body.priorityOnly),
+          skipLiveYouTube: Boolean(body.skipLiveYouTube),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        res.status(502).json({ error: safeErrorMessage(err, "Failed to upgrade soundtrack playback") });
+      }
     }
-  });
+  );
 
-  router.post("/music/soundtracks/sync", async (req: Request, res: Response) => {
-    try {
-      const includeBroadDiscovery = req.body?.includeBroadDiscovery !== false;
-      const maxSeeds = Math.min(Math.max(5, Number(req.body?.maxSeeds) || 35), 40);
-      const result = await syncMovieSoundtracksFromProviders({ includeBroadDiscovery, maxSeeds });
-      const audit = auditMovieSoundtrackCollections();
-      res.json({ ok: true, result, audit });
-    } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to sync movie soundtracks" });
+  router.post(
+    "/music/soundtracks/sync",
+    requireFirebaseAdmin,
+    importLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const includeBroadDiscovery = req.body?.includeBroadDiscovery !== false;
+        const maxSeeds = Math.min(Math.max(5, Number(req.body?.maxSeeds) || 35), 40);
+        const result = await syncMovieSoundtracksFromProviders({ includeBroadDiscovery, maxSeeds });
+        const audit = auditMovieSoundtrackCollections();
+        res.json({ ok: true, result, audit });
+      } catch (err) {
+        res.status(502).json({ error: safeErrorMessage(err, "Failed to sync movie soundtracks") });
+      }
     }
-  });
+  );
 
   router.post("/music/soundtracks/listen", (req: Request, res: Response) => {
     try {
@@ -1404,7 +1484,7 @@ function createApiRouter(): Router {
       }
       res.json({ playlist: soundtrack });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load movie soundtrack" });
+      res.status(500).json({ error: safeErrorMessage(err, "Failed to load movie soundtrack") });
     }
   });
 
@@ -1493,7 +1573,7 @@ function createApiRouter(): Router {
         },
       });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to load playlist" });
+      res.status(502).json({ error: safeErrorMessage(err, "Failed to load playlist") });
     }
   });
 
@@ -1508,7 +1588,7 @@ function createApiRouter(): Router {
       const albums = await getITunesProvider().searchAlbums(q || "arijit singh pritam diljit", 18, "IN");
       res.json({ albums });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to load albums" });
+      res.status(502).json({ error: safeErrorMessage(err, "Failed to load albums") });
     }
   });
 
@@ -1527,7 +1607,7 @@ function createApiRouter(): Router {
       const songs = await getITunesProvider().getAlbumTracks(id);
       res.json({ songs });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to load album tracks" });
+      res.status(502).json({ error: safeErrorMessage(err, "Failed to load album tracks") });
     }
   });
 
@@ -1551,7 +1631,7 @@ function createApiRouter(): Router {
       ]);
       res.json({ artists: deriveArtists([...inRes.songs, ...usRes.songs]).slice(0, 18) });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : "Failed to load artists" });
+      res.status(502).json({ error: safeErrorMessage(err, "Failed to load artists") });
     }
   });
 
@@ -1579,7 +1659,7 @@ function createApiRouter(): Router {
       res.json({ artists });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : "Failed to load DJ artists.",
+        error: safeErrorMessage(err, "Failed to load DJ artists."),
       });
     }
   });
@@ -1589,11 +1669,10 @@ function createApiRouter(): Router {
       const mode = String(req.body?.mode || "Party").slice(0, 40);
       const mood = String(req.body?.mood || "").slice(0, 300);
       const currentTrack = req.body?.currentTrack as Partial<SongDTO> | undefined;
-      const excludeIds = Array.isArray(req.body?.excludeIds) ? req.body.excludeIds.map(String) : [];
-      const excludeTitles = Array.isArray(req.body?.excludeTitles)
-        ? req.body.excludeTitles.map(String).slice(0, 25)
-        : [];
+      const excludeIds = clampStringList(req.body?.excludeIds, 100, 128);
+      const excludeTitles = clampStringList(req.body?.excludeTitles, 25, 160);
       const trackCount = Math.min(Math.max(5, Number(req.body?.trackCount) || 8), 12);
+      const safeWeights = parseFiniteWeights(req.body?.weights);
 
       // Compute instant deterministic Bollywood-first mode+context mix as zero-timeout guarantee
       const deterministicMix = await generateContextAwareMix({
@@ -1603,7 +1682,7 @@ function createApiRouter(): Router {
         excludeIds,
         excludeTitles,
         trackCount,
-        weights: req.body?.weights,
+        weights: safeWeights,
       });
 
       // Optionally enrich mix title/tracks with fast Gemini curation ONLY if responsive within 1800ms
@@ -1720,7 +1799,7 @@ function createApiRouter(): Router {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : "Failed to generate context-aware DJ mix.",
+        error: safeErrorMessage(err, "Failed to generate context-aware DJ mix."),
       });
     }
   });
@@ -1746,13 +1825,10 @@ function createApiRouter(): Router {
       const skippedTracks = Array.isArray(req.body?.skippedTracks)
         ? req.body.skippedTracks.slice(0, 40)
         : undefined;
-      const excludeIds = Array.isArray(req.body?.excludeIds) ? req.body.excludeIds.map(String) : [];
-      const excludeTitles = Array.isArray(req.body?.excludeTitles)
-        ? req.body.excludeTitles.map(String).slice(0, 40)
-        : [];
-      const recentlyPlayedIds = Array.isArray(req.body?.recentlyPlayedIds)
-        ? req.body.recentlyPlayedIds.map(String)
-        : [];
+      const excludeIds = clampStringList(req.body?.excludeIds, 100, 128);
+      const excludeTitles = clampStringList(req.body?.excludeTitles, 40, 160);
+      const recentlyPlayedIds = clampStringList(req.body?.recentlyPlayedIds, 60, 128);
+      const safeWeights = parseFiniteWeights(req.body?.weights);
       const limit = Math.min(Math.max(1, Number(req.body?.limit) || 10), 25);
       const offset = Math.max(0, Number(req.body?.offset) || 0);
 
@@ -1831,7 +1907,7 @@ function createApiRouter(): Router {
         recentlyPlayedIds,
         limit,
         offset,
-        weights: req.body?.weights,
+        weights: safeWeights,
       });
 
       const result = await Promise.race([
@@ -1842,7 +1918,7 @@ function createApiRouter(): Router {
       res.json(result);
     } catch (err) {
       res.status(504).json({
-        error: err instanceof Error ? err.message : "Recommendation lookup timed out.",
+        error: safeErrorMessage(err, "Recommendation lookup timed out."),
       });
     }
   });
@@ -1865,10 +1941,8 @@ function createApiRouter(): Router {
       const trackCount = Math.min(Math.max(1, Number(req.body?.trackCount) || 12), 24);
       const mood = String(req.body?.mood || "").slice(0, 300);
       const currentTrack = req.body?.currentTrack as Partial<SongDTO> | undefined;
-      const excludeIds = Array.isArray(req.body?.excludeIds) ? req.body.excludeIds.map(String) : [];
-      const excludeTitles = Array.isArray(req.body?.excludeTitles)
-        ? req.body.excludeTitles.map(String).slice(0, 40)
-        : [];
+      const excludeIds = clampStringList(req.body?.excludeIds, 100, 128);
+      const excludeTitles = clampStringList(req.body?.excludeTitles, 40, 160);
       const skippedTracks = Array.isArray(req.body?.skippedTracks)
         ? req.body.skippedTracks.slice(0, 50)
         : [];
@@ -1905,7 +1979,7 @@ function createApiRouter(): Router {
       res.json({ session });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : "Failed to prepare DJ session queue.",
+        error: safeErrorMessage(err, "Failed to prepare DJ session queue."),
       });
     }
   };
@@ -1975,7 +2049,7 @@ function createApiRouter(): Router {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : "Failed to analyze track structure.",
+        error: safeErrorMessage(err, "Failed to analyze track structure."),
       });
     }
   });
@@ -2085,7 +2159,7 @@ function createApiRouter(): Router {
       res.json({ tracks: enriched });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : "Failed to analyze DJ batch tracks.",
+        error: safeErrorMessage(err, "Failed to analyze DJ batch tracks."),
       });
     }
   });
@@ -2157,7 +2231,7 @@ function createApiRouter(): Router {
       res.json({ saved: Boolean(updated), analysis: updated });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : "Failed to save track audio measurements.",
+        error: safeErrorMessage(err, "Failed to save track audio measurements."),
       });
     }
   });
@@ -2319,7 +2393,7 @@ function createApiRouter(): Router {
       res.json(enriched);
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : "Failed to enrich OVARA UNFOLDED credits.",
+        error: safeErrorMessage(err, "Failed to enrich OVARA UNFOLDED credits."),
       });
     }
   });
@@ -2335,7 +2409,7 @@ function createApiRouter(): Router {
     if (/^\/assets\/[a-zA-Z0-9._\/-]+$/.test(rawUrl) && !rawUrl.includes("..")) {
       const resolvedLocal = path.resolve(__dirname, "public", rawUrl.replace(/^\/+/, ""));
       const publicRoot = path.resolve(__dirname, "public");
-      if (resolvedLocal.startsWith(publicRoot) && fs.existsSync(resolvedLocal)) {
+      if (resolvedLocal.startsWith(publicRoot + path.sep) && fs.existsSync(resolvedLocal)) {
         res.setHeader("Access-Control-Allow-Origin", "*");
         res.sendFile(resolvedLocal);
         return;
@@ -2398,7 +2472,7 @@ function createApiRouter(): Router {
       const stem = rawUrl.replace(/\.(?:jpg|jpeg|png|webp)$/i, "");
       const localVariant = path.resolve(__dirname, "public", `${stem.replace(/^\/+/, "")}-${reqWidth <= 96 ? 96 : reqWidth <= 180 ? 180 : 384}.webp`);
       const publicRoot = path.resolve(__dirname, "public");
-      if (localVariant.startsWith(publicRoot) && fs.existsSync(localVariant)) {
+      if (localVariant.startsWith(publicRoot + path.sep) && fs.existsSync(localVariant)) {
         res.setHeader("Cache-Control", "public, max-age=604800, immutable");
         res.setHeader("Content-Type", "image/webp");
         res.setHeader("Access-Control-Allow-Origin", "*");
@@ -2436,7 +2510,58 @@ function createApiRouter(): Router {
   });
 
   router.get("/media/stats", (_req: Request, res: Response) => {
-    res.json(getMediaProxyStats());
+    res.json({
+      ...getMediaProxyStats(),
+      imagekit: getImageKitStatus(),
+    });
+  });
+
+  // ---- ImageKit Upload Auth & Avatar Upload (server-signed, Firebase Auth protected) ----
+  router.get("/media/imagekit-auth", requireFirebaseAuth, (_req: Request, res: Response) => {
+    const params = getImageKitAuthParams();
+    if (!params) {
+      res.status(503).json({
+        error: "ImageKit is not configured on the server.",
+        configured: false,
+      });
+      return;
+    }
+    res.json({
+      configured: true,
+      ...params,
+    });
+  });
+
+  router.post("/media/upload-avatar", requireFirebaseAuth, playbackLimiter, async (req: Request, res: Response) => {
+    if (!isImageKitConfigured()) {
+      res.status(503).json({
+        error: "ImageKit is not configured on the server.",
+        configured: false,
+      });
+      return;
+    }
+
+    const dataUri = typeof req.body?.dataUri === "string" ? req.body.dataUri.trim() : "";
+    const fileName = typeof req.body?.fileName === "string" ? req.body.fileName.trim() : undefined;
+    const uid = (req as { firebaseUser?: { uid?: string } }).firebaseUser?.uid || "user";
+
+    if (!dataUri) {
+      res.status(400).json({ error: "Image payload (dataUri) is required." });
+      return;
+    }
+
+    try {
+      const uploaded = await uploadAvatarToImageKit({ userId: uid, dataUri, fileName });
+      res.json({
+        configured: true,
+        provider: "imagekit",
+        ...uploaded,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: safeErrorMessage(err, "Failed to upload avatar to ImageKit."),
+      });
+    }
   });
 
   // Real PostgreSQL-backed auth, profile, liked songs, listening history & user playlists
@@ -2445,6 +2570,24 @@ function createApiRouter(): Router {
   router.use((_req: Request, res: Response) => {
     res.status(404).json({ error: "API endpoint not found" });
   });
+
+  function apiErrorMiddleware(err: unknown, _req: Request, res: Response, _next: NextFunction) {
+    if (res.headersSent) return;
+    const status =
+      typeof err === "object" && err !== null && "status" in err && typeof (err as { status?: unknown }).status === "number"
+        ? Math.min(599, Math.max(400, (err as { status: number }).status))
+        : 500;
+    const rawMsg =
+      err instanceof Error
+        ? err.message
+        : typeof err === "object" && err !== null && "message" in err && typeof (err as { message?: unknown }).message === "string"
+        ? (err as { message: string }).message
+        : "Internal server error";
+    const safeMsg = status >= 500 && IS_PROD ? "Internal server error" : rawMsg || "Request failed";
+    res.status(status).json({ error: safeMsg });
+  }
+
+  router.use(apiErrorMiddleware);
 
   return router;
 }
@@ -2461,6 +2604,21 @@ async function startServer() {
   const apiRouter = createApiRouter();
   app.use("/api/v1", apiCacheControlMiddleware, apiRouter);
   app.use("/api", apiCacheControlMiddleware, apiRouter);
+  app.use(["/api", "/api/v1"], (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const status =
+      typeof err === "object" && err !== null && "status" in err && typeof (err as { status?: unknown }).status === "number"
+        ? Math.min(599, Math.max(400, (err as { status: number }).status))
+        : 500;
+    const rawMsg =
+      err instanceof Error
+        ? err.message
+        : typeof err === "object" && err !== null && "message" in err && typeof (err as { message?: unknown }).message === "string"
+        ? (err as { message: string }).message
+        : "Internal server error";
+    const safeMsg = status >= 500 && IS_PROD ? "Internal server error" : rawMsg || "Request failed";
+    res.status(status).json({ error: safeMsg });
+  });
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import("vite");
@@ -2491,6 +2649,15 @@ async function startServer() {
         res.setHeader("Cache-Control", "no-cache");
         res.sendFile(path.join(distDir, "index.html"));
       });
+    } else {
+      app.get("/", (_req: Request, res: Response) => {
+        res.json({
+          ok: true,
+          service: "ovara-api",
+          status: "running",
+          health: "/api/health",
+        });
+      });
     }
   }
 
@@ -2512,9 +2679,30 @@ async function startServer() {
     void initDatabase();
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`OVARA server running on http://localhost:${PORT} (API mounted at /api and /api/v1)`);
+  const server = app.listen(PORT, "0.0.0.0", () => {
+    console.log(`OVARA server running on http://0.0.0.0:${PORT} (API mounted at /api and /api/v1)`);
   });
+
+  let shuttingDown = false;
+  const shutdownGracefully = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; shutting down OVARA server gracefully...`);
+    stopAutomatedDiscoveryScheduler();
+    const forceExitTimer = setTimeout(() => {
+      process.exit(0);
+    }, 8000);
+    forceExitTimer.unref?.();
+    server.close(() => {
+      void closeDatabase().finally(() => {
+        clearTimeout(forceExitTimer);
+        process.exit(0);
+      });
+    });
+  };
+
+  process.once("SIGTERM", () => shutdownGracefully("SIGTERM"));
+  process.once("SIGINT", () => shutdownGracefully("SIGINT"));
 }
 
 startServer().catch((err) => {

@@ -38,33 +38,55 @@ export function normalizeApiBaseUrl(raw?: string | null): string {
   const trimmed = (raw || "").trim().replace(/\/+$/, "");
   if (!trimmed) return "/api";
   if (trimmed.startsWith("/")) return trimmed;
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
+
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (!parsed.pathname || parsed.pathname === "/") {
+      return `${parsed.origin}/api`;
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return withScheme;
+  }
+}
+
+function sanitizeRemoteApiTarget(url: string, fallback = "/api"): string {
+  if (isRemoteFrontendOrigin() && isLocalhostUrl(url)) {
+    return fallback;
+  }
+  return url;
 }
 
 /**
  * Resolves the active API base URL with clear precedence:
  * 1. Explicit runtime override saved via Settings (`localStorage.ovara_api_base_url`)
- * 2. Build-time environment variable (`VITE_API_BASE_URL`, e.g. http://localhost:4000/api/v1 or https://api.example.com/api/v1)
+ * 2. Build-time environment variable (`VITE_API_BASE_URL`, e.g. https://ovara-api.up.railway.app/api)
  * 3. Same-origin `/api` fallback (served by OVARA's Express server)
  *
- * When the frontend is running on a remote HTTPS origin (e.g. AI Studio preview),
- * a `http://localhost:*` URL cannot be reached directly by the cloud preview.
+ * When the frontend is running on a remote HTTPS origin (e.g. Vercel or AI Studio preview),
+ * any accidental `http://localhost:*` value is ignored to prevent production browser failures.
  */
-export const DEFAULT_API_BASE_URL = normalizeApiBaseUrl(
-  (import.meta.env.VITE_API_BASE_URL as string | undefined) || "/api"
+export const DEFAULT_API_BASE_URL = sanitizeRemoteApiTarget(
+  normalizeApiBaseUrl((import.meta.env.VITE_API_BASE_URL as string | undefined) || "/api")
 );
 
 export function getApiBaseUrl(): string {
   try {
     const custom = localStorage.getItem("ovara_api_base_url");
     if (custom && custom.trim()) {
-      return normalizeApiBaseUrl(custom);
+      return sanitizeRemoteApiTarget(normalizeApiBaseUrl(custom), DEFAULT_API_BASE_URL);
     }
   } catch {
     // ignore storage errors
   }
   return DEFAULT_API_BASE_URL;
+}
+
+export function buildApiAssetUrl(endpointPath: string): string {
+  const base = getApiBaseUrl().replace(/\/+$/, "");
+  const cleanPath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
+  return `${base}${cleanPath}`;
 }
 
 export function getApiUrlSource(): "override" | "env" | "default" {

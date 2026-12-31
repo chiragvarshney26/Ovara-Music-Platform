@@ -44,10 +44,10 @@ export function useKeyboardControls() {
         togglePlay();
       } else if (e.code === "ArrowRight" && (e.metaKey || e.ctrlKey || e.shiftKey)) {
         e.preventDefault();
-        nextTrack();
+        nextTrack(true);
       } else if (e.code === "ArrowLeft" && (e.metaKey || e.ctrlKey || e.shiftKey)) {
         e.preventDefault();
-        prevTrack();
+        prevTrack(true);
       } else if (e.code === "ArrowRight") {
         const { currentTime, duration } = getPlaybackTime();
         if (duration > 0) {

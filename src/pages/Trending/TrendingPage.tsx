@@ -38,38 +38,33 @@ function TrendingCard({
   const liked = isLiked(song.id);
 
   return (
-    <div className="group flex flex-col rounded-2xl p-2.5 bg-white dark:bg-[#121212] hover:bg-[#FAFAFA] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] hover:border-black/[0.15] dark:hover:border-white/[0.12] shadow-xs dark:shadow-none transition-[transform,background-color,border-color] duration-200 ease-out hover:-translate-y-0.5">
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={() => playTrack(song, queue)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            playTrack(song, queue);
-          }
-        }}
-        className="relative aspect-square w-full rounded-xl overflow-hidden bg-[#EBEBEB] dark:bg-[#191919] mb-3 cursor-pointer"
-      >
-        <Artwork
-          src={song.coverUrl}
-          alt={song.title}
-          className="w-full h-full transition-transform duration-300 group-hover:scale-[1.03]"
-        />
-        <span className="absolute left-2 top-2 px-2 py-0.5 rounded-md bg-black/75 text-[11px] font-semibold text-white tabular-nums">
+    <div className="group min-w-0 w-full flex flex-col rounded-2xl p-2.5 bg-white dark:bg-[#121212] hover:bg-[#FAFAFA] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] hover:border-black/[0.15] dark:hover:border-white/[0.12] shadow-xs dark:shadow-none transition-[transform,background-color,border-color] duration-200 ease-out hover:-translate-y-0.5">
+      <div className="relative aspect-square w-full rounded-xl overflow-hidden bg-[#EBEBEB] dark:bg-[#191919] mb-3">
+        <button
+          type="button"
+          onClick={() => playTrack(song, queue)}
+          aria-label={`Play ${song.title}`}
+          className="w-full h-full block focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FF253A] cursor-pointer"
+        >
+          <Artwork
+            src={song.coverUrl}
+            alt={song.title}
+            className="w-full h-full transition-transform duration-300 group-hover:scale-[1.03]"
+          />
+        </button>
+        <span className="pointer-events-none absolute left-2 top-2 px-2 py-0.5 rounded-md bg-black/75 text-[11px] font-semibold text-white tabular-nums">
           #{rank}
         </span>
 
         {/* Top-right Favourite button */}
         <button
           type="button"
-          onClick={(e) => {
-            e.stopPropagation();
+          onClick={() => {
             const added = toggleLike(song);
             showToast(added ? `Saved "${song.title}" to Liked Songs` : `Removed from Liked Songs`);
           }}
           aria-label={liked ? `Remove ${song.title} from favourites` : `Favourite ${song.title}`}
-          className={`absolute right-2 top-2 w-8 h-8 rounded-full bg-black/70 hover:bg-black flex items-center justify-center transition-opacity ${
+          className={`absolute right-2 top-2 z-10 w-8 h-8 rounded-full bg-black/70 hover:bg-black flex items-center justify-center transition-opacity ${
             liked ? "opacity-100 text-[#FF253A]" : "opacity-0 group-hover:opacity-100 text-white"
           }`}
         >
@@ -77,16 +72,15 @@ function TrendingCard({
         </button>
 
         {/* Bottom-right Queue + Play buttons */}
-        <div className="absolute right-2 bottom-2 flex items-center gap-1.5">
+        <div className="absolute right-2 bottom-2 z-10 flex items-center gap-1.5 pointer-events-none">
           <button
             type="button"
-            onClick={(e) => {
-              e.stopPropagation();
+            onClick={() => {
               addToQueue(song);
               showToast(`Added "${song.title}" to queue`);
             }}
             aria-label={`Add ${song.title} to queue`}
-            className="w-9 h-9 rounded-full bg-black/75 hover:bg-black text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+            className="pointer-events-auto w-9 h-9 rounded-full bg-black/75 hover:bg-black text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
           >
             <ListPlus className="w-4 h-4" />
           </button>
@@ -110,7 +104,7 @@ function TrendingCard({
       <button
         type="button"
         onClick={() => playTrack(song, queue)}
-        className="text-left focus:outline-none"
+        className="w-full min-w-0 text-left focus:outline-none"
       >
         <p
           className={`text-sm font-semibold truncate leading-snug ${

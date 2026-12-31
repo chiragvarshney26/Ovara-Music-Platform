@@ -9,6 +9,7 @@ import {
   ListMusic,
   LogIn,
   Mic2,
+  Phone,
   Radio,
   Search,
   Settings,
@@ -42,7 +43,15 @@ const DRAWER_LINKS: DrawerItemConfig[] = [
   { to: "/settings", label: "Settings", icon: Settings },
 ];
 
-export function MobileDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function MobileDrawer({
+  open,
+  onClose,
+  onOpenContact,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onOpenContact: () => void;
+}) {
   const { isAuthenticated } = useAuth();
   return (
     <AnimatePresence>
@@ -78,26 +87,40 @@ export function MobileDrawer({ open, onClose }: { open: boolean; onClose: () => 
               {DRAWER_LINKS.map((item) => {
                 const Icon = item.icon;
                 return (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    end={item.end}
-                    onClick={onClose}
-                    className={({ isActive }) =>
-                      `flex items-center gap-3.5 px-4 min-h-[46px] rounded-xl text-sm font-medium transition-colors ${
-                        isActive
-                          ? item.accent
-                            ? "bg-[#FF1738]/12 text-[#FF1738] dark:bg-[#FF1738]/15"
-                            : "bg-[#EFEFEF] text-[#111111] dark:bg-[#191919] dark:text-white"
-                          : item.accent
-                          ? "text-[#FF1738] hover:bg-[#FF1738]/10"
-                          : "text-[#666666] hover:text-[#111111] hover:bg-black/[0.045] dark:text-[#A0A0A0] dark:hover:text-white dark:hover:bg-white/[0.04]"
-                      }`
-                    }
-                  >
-                    <Icon className="w-[18px] h-[18px] shrink-0" />
-                    <span>{item.label}</span>
-                  </NavLink>
+                  <div key={item.to}>
+                    {item.to === "/profile" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenContact();
+                        }}
+                        className="w-full flex items-center gap-3.5 px-4 min-h-[46px] rounded-xl text-sm font-medium text-[#666666] hover:text-[#111111] hover:bg-black/[0.045] dark:text-[#A0A0A0] dark:hover:text-white dark:hover:bg-white/[0.04] transition-colors mb-1"
+                      >
+                        <Phone className="w-[18px] h-[18px] shrink-0" />
+                        <span>Contact</span>
+                      </button>
+                    )}
+                    <NavLink
+                      to={item.to}
+                      end={item.end}
+                      onClick={onClose}
+                      className={({ isActive }) =>
+                        `flex items-center gap-3.5 px-4 min-h-[46px] rounded-xl text-sm font-medium transition-colors ${
+                          isActive
+                            ? item.accent
+                              ? "bg-[#FF1738]/12 text-[#FF1738] dark:bg-[#FF1738]/15"
+                              : "bg-[#EFEFEF] text-[#111111] dark:bg-[#191919] dark:text-white"
+                            : item.accent
+                            ? "text-[#FF1738] hover:bg-[#FF1738]/10"
+                            : "text-[#666666] hover:text-[#111111] hover:bg-black/[0.045] dark:text-[#A0A0A0] dark:hover:text-white dark:hover:bg-white/[0.04]"
+                        }`
+                      }
+                    >
+                      <Icon className="w-[18px] h-[18px] shrink-0" />
+                      <span>{item.label}</span>
+                    </NavLink>
+                  </div>
                 );
               })}
               {!isAuthenticated && (

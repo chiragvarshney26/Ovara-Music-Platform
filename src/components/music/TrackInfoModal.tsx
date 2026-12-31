@@ -8,6 +8,7 @@ import type { Artist } from "../../types/music";
 import { Artwork } from "../common/Artwork";
 import { ArtistAvatar } from "../common/ArtistAvatar";
 import { formatTime } from "../../utils/format";
+import { toRenderableText } from "../../utils/errorUtils";
 
 export function TrackInfoModal() {
   const { infoSong, openTrackInfo } = useAudioPlayer();
@@ -215,10 +216,12 @@ export function TrackInfoModal() {
                     : "Catalog Metadata"}
                 </dd>
               </div>
-              {infoSong.reason && !infoSong.fullPlaybackAvailable && (
+              {toRenderableText(infoSong.reason) && !infoSong.fullPlaybackAvailable && (
                 <div className="py-2.5">
                   <dt className="text-[#666666] dark:text-[#A1A1A1] text-xs mb-1">Availability Notice</dt>
-                  <dd className="text-xs text-[#444444] dark:text-white/80 leading-relaxed">{infoSong.reason}</dd>
+                  <dd className="text-xs text-[#444444] dark:text-white/80 leading-relaxed">
+                    {toRenderableText(infoSong.reason)}
+                  </dd>
                 </div>
               )}
             </dl>

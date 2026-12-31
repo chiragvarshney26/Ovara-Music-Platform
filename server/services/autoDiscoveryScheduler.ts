@@ -578,6 +578,15 @@ export function startAutomatedDiscoveryScheduler(): void {
   timers.push(warmupCatalog);
 }
 
+export function stopAutomatedDiscoveryScheduler(): void {
+  for (const timer of timers) {
+    clearTimeout(timer);
+    clearInterval(timer);
+  }
+  timers.length = 0;
+  schedulerStarted = false;
+}
+
 /**
  * Returns safe public discovery telemetry (zero secrets, zero internal API keys).
  */

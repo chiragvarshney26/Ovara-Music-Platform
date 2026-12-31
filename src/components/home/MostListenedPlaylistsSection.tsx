@@ -120,11 +120,15 @@ export const MostListenedPlaylistsSection = memo(function MostListenedPlaylistsS
         className="flex gap-3 sm:gap-3.5 overflow-x-auto no-scrollbar pb-1 snap-x snap-mandatory"
       >
         {cards.map((card) => (
-          <Link
+          <div
             key={card.slug}
-            to={`/playlists/${card.slug}`}
-            className="group snap-start flex flex-col w-[138px] sm:w-[158px] lg:w-[168px] shrink-0 rounded-xl bg-[#FAFAFA] dark:bg-[#FFFFFF] border border-black/[0.08] p-2 shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:shadow-[0_10px_22px_rgba(0,0,0,0.09)] hover:-translate-y-0.5 transition-[transform,box-shadow,border-color] duration-200 ease-out"
+            className="group relative snap-start flex flex-col w-[138px] sm:w-[158px] lg:w-[168px] shrink-0 rounded-xl bg-[#FAFAFA] dark:bg-[#FFFFFF] border border-black/[0.08] p-2 shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:shadow-[0_10px_22px_rgba(0,0,0,0.09)] hover:-translate-y-0.5 transition-[transform,box-shadow,border-color] duration-200 ease-out"
           >
+            <Link
+              to={`/playlists/${card.slug}`}
+              aria-label={`Open ${card.movieTitle}`}
+              className="absolute inset-0 z-10 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF1738]"
+            />
             <div className="relative aspect-square w-full rounded-lg overflow-hidden bg-[#EAEAE5] mb-2">
               <Artwork
                 src={card.coverUrl}
@@ -138,7 +142,7 @@ export const MostListenedPlaylistsSection = memo(function MostListenedPlaylistsS
                 aria-label={`Play ${card.movieTitle} soundtrack`}
                 onClick={(e) => handlePlayCollection(e, card)}
                 disabled={loadingSlug === card.slug}
-                className="absolute right-2 bottom-2 w-8 h-8 rounded-full bg-[#111111] hover:bg-[#2A2A2A] text-white flex items-center justify-center shadow-md sm:opacity-0 sm:translate-y-1 sm:group-hover:opacity-100 sm:group-hover:translate-y-0 transition-all duration-200 disabled:opacity-70"
+                className="absolute right-2 bottom-2 z-20 w-8 h-8 rounded-full bg-[#111111] hover:bg-[#2A2A2A] text-white flex items-center justify-center shadow-md sm:opacity-0 sm:translate-y-1 sm:group-hover:opacity-100 sm:group-hover:translate-y-0 transition-all duration-200 disabled:opacity-70"
               >
                 {loadingSlug === card.slug ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -148,7 +152,7 @@ export const MostListenedPlaylistsSection = memo(function MostListenedPlaylistsS
               </button>
             </div>
 
-            <div className="px-0.5 min-w-0">
+            <div className="relative z-10 pointer-events-none px-0.5 min-w-0">
               <p className="font-display text-[13px] font-bold text-[#111111] truncate leading-snug">
                 {card.movieTitle}
               </p>
@@ -157,7 +161,7 @@ export const MostListenedPlaylistsSection = memo(function MostListenedPlaylistsS
                 {card.songCount} {card.songCount === 1 ? "song" : "songs"}
               </p>
             </div>
-          </Link>
+          </div>
         ))}
       </div>
     </section>

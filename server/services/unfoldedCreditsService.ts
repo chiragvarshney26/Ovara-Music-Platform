@@ -923,6 +923,7 @@ const ALLOWED_POSTER_IMAGE_HOSTS = new Set([
   "usercontent.jamendo.com",
   "imgjam.com",
   "storage.googleapis.com",
+  "ik.imagekit.io",
 ]);
 
 export function isAllowedPosterImageUrl(rawUrl: string): URL | null {

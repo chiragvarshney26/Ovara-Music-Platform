@@ -1,3 +1,4 @@
+import axios from "axios";
 import type {
   LicenseInfo,
   MusicProvider,
@@ -105,32 +106,144 @@ const SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token";
 const SPOTIFY_API_BASE = "https://api.spotify.com/v1";
 // Spotify Web API Feb 2026 Development Mode caps GET /v1/search limit at 10.
 const SPOTIFY_SEARCH_MAX_LIMIT = 10;
+const SPOTIFY_HTTP_TIMEOUT_MS = 10_000;
+const SPOTIFY_NETWORK_COOLDOWN_MS = 60_000;
 
-async function readSafeSpotifyError(res: Response): Promise<string> {
-  try {
-    const rawText = await res.text();
-    if (!rawText) return res.statusText || `HTTP ${res.status}`;
-    try {
-      const parsed = JSON.parse(rawText) as {
-        error?: string | { status?: number; message?: string };
-        error_description?: string;
-      };
-      if (typeof parsed.error === "object" && parsed.error?.message) {
-        return String(parsed.error.message).slice(0, 260);
-      }
-      if (parsed.error_description) {
-        return `${parsed.error ? `${parsed.error}: ` : ""}${parsed.error_description}`.slice(0, 260);
-      }
-      if (typeof parsed.error === "string") {
-        return parsed.error.slice(0, 260);
-      }
-    } catch {
-      // Plain text error response from Spotify edge/gateway
-    }
-    return rawText.replace(/\s+/g, " ").trim().slice(0, 260);
-  } catch {
-    return res.statusText || `HTTP ${res.status}`;
+interface RawSpotifyHttpResponse {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  retryAfter?: number;
+  text: string;
+}
+
+function hasProxyEnvConfigured(): boolean {
+  return Boolean(
+    process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      process.env.HTTP_PROXY ||
+      process.env.http_proxy
+  );
+}
+
+function extractRetryAfterHeader(val: unknown): number | undefined {
+  if (typeof val === "string") {
+    const parsed = Number(val);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
   }
+  if (Array.isArray(val) && val.length > 0) {
+    const parsed = Number(val[0]);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function formatTransportError(err: unknown): string {
+  if (axios.isAxiosError(err)) {
+    const code = err.code ? `${err.code}: ` : "";
+    return `${code}${err.message}`.slice(0, 220);
+  }
+  if (err instanceof Error) {
+    const cause = (err as Error & { cause?: { code?: string; message?: string } }).cause;
+    const causeDetail = cause?.code ? ` (${cause.code})` : cause?.message ? ` (${cause.message})` : "";
+    return `${err.message}${causeDetail}`.slice(0, 220);
+  }
+  return "Network request to Spotify failed";
+}
+
+async function runFetchRequest(
+  url: string,
+  opts: { method: "GET" | "POST"; headers: Record<string, string>; body?: string },
+  timeoutMs: number
+): Promise<RawSpotifyHttpResponse> {
+  const res = await fetch(url, {
+    method: opts.method,
+    headers: opts.headers,
+    body: opts.body,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await res.text().catch(() => "");
+  return {
+    ok: res.ok,
+    status: res.status,
+    statusText: res.statusText || "",
+    retryAfter: extractRetryAfterHeader(res.headers.get("retry-after")),
+    text,
+  };
+}
+
+async function runAxiosRequest(
+  url: string,
+  opts: { method: "GET" | "POST"; headers: Record<string, string>; body?: string },
+  timeoutMs: number
+): Promise<RawSpotifyHttpResponse> {
+  const res = await axios.request<string>({
+    url,
+    method: opts.method,
+    headers: opts.headers,
+    data: opts.body,
+    timeout: timeoutMs,
+    responseType: "text",
+    transformResponse: [(data) => (typeof data === "string" ? data : data == null ? "" : JSON.stringify(data))],
+    validateStatus: () => true,
+  });
+  const text = typeof res.data === "string" ? res.data : JSON.stringify(res.data ?? "");
+  return {
+    ok: res.status >= 200 && res.status < 300,
+    status: res.status,
+    statusText: res.statusText || "",
+    retryAfter: extractRetryAfterHeader(res.headers?.["retry-after"]),
+    text,
+  };
+}
+
+/**
+ * Resilient HTTP transport for Spotify OAuth & Web API:
+ * - Honors HTTPS_PROXY/HTTP_PROXY via axios when present (Node fetch ignores proxy env by default).
+ * - Falls back between fetch and axios and retries once on transient network/timeout errors.
+ */
+async function executeSpotifyHttp(
+  url: string,
+  opts: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }
+): Promise<RawSpotifyHttpResponse> {
+  const preferAxios = hasProxyEnvConfigured();
+  const transports = preferAxios ? [runAxiosRequest, runFetchRequest] : [runFetchRequest, runAxiosRequest];
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const transport = transports[Math.min(attempt, transports.length - 1)];
+    try {
+      return await transport(url, opts, SPOTIFY_HTTP_TIMEOUT_MS);
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
+  }
+  throw lastError;
+}
+
+function readSafeSpotifyError(status: number, statusText: string, rawText: string): string {
+  if (!rawText) return statusText || `HTTP ${status}`;
+  try {
+    const parsed = JSON.parse(rawText) as {
+      error?: string | { status?: number; message?: string };
+      error_description?: string;
+    };
+    if (typeof parsed.error === "object" && parsed.error?.message) {
+      return String(parsed.error.message).slice(0, 260);
+    }
+    if (parsed.error_description) {
+      return `${parsed.error ? `${parsed.error}: ` : ""}${parsed.error_description}`.slice(0, 260);
+    }
+    if (typeof parsed.error === "string") {
+      return parsed.error.slice(0, 260);
+    }
+  } catch {
+    // Plain text error response from Spotify edge/gateway
+  }
+  return rawText.replace(/\s+/g, " ").trim().slice(0, 260) || statusText || `HTTP ${status}`;
 }
 
 function classifyOAuthError(status: number, rawMessage: string, retryAfter?: number): {
@@ -230,6 +343,7 @@ export class SpotifyProvider implements MusicProvider {
   }> | null = null;
   private rateLimitedUntil = 0;
   private forbiddenUntil = 0;
+  private networkErrorUntil = 0;
   private loggedForbiddenInWindow = false;
   private lastAuthStatus: number | undefined = undefined;
   private lastSearchState: {
@@ -258,29 +372,40 @@ export class SpotifyProvider implements MusicProvider {
   }
 
   /**
-   * Returns false temporarily after Spotify returns an app-level 403 restriction
-   * so background multi-provider searches stop spamming blocked requests.
+   * Returns false temporarily after Spotify returns an app-level 403 restriction,
+   * rate limit, or transient network failure so background multi-provider searches
+   * stop spamming blocked or unreachable requests.
    * Explicit provider="spotify" queries and /status diagnostics bypass this check.
    */
   isAvailableForAutoSearch(): boolean {
     if (!this.isConfigured()) return false;
-    if (this.rateLimitedUntil > Date.now()) return false;
-    if (this.forbiddenUntil > Date.now()) return false;
+    const now = Date.now();
+    if (this.rateLimitedUntil > now) return false;
+    if (this.forbiddenUntil > now) return false;
+    if (this.networkErrorUntil > now) return false;
     return true;
   }
 
   getAutoSearchSkipReason(): { errorType: SpotifyErrorType; message: string } | null {
-    if (this.forbiddenUntil > Date.now() && this.lastError?.message) {
+    const now = Date.now();
+    if (this.forbiddenUntil > now && this.lastError?.message) {
       return {
         errorType: this.lastError.errorType || "forbidden_restriction",
         message: this.lastError.message,
       };
     }
-    if (this.rateLimitedUntil > Date.now()) {
-      const waitSeconds = Math.ceil((this.rateLimitedUntil - Date.now()) / 1000);
+    if (this.rateLimitedUntil > now) {
+      const waitSeconds = Math.ceil((this.rateLimitedUntil - now) / 1000);
       return {
         errorType: "rate_limit",
         message: `Spotify rate limit active. Retry after ${waitSeconds}s.`,
+      };
+    }
+    if (this.networkErrorUntil > now) {
+      const waitSeconds = Math.ceil((this.networkErrorUntil - now) / 1000);
+      return {
+        errorType: "network_error",
+        message: this.lastError?.message || `Spotify temporarily unreachable. Retry after ${waitSeconds}s.`,
       };
     }
     return null;
@@ -343,20 +468,20 @@ export class SpotifyProvider implements MusicProvider {
 
     const requestPromise = (async () => {
       const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
-      let res: Response;
+      let res: RawSpotifyHttpResponse;
       try {
-        res = await fetch(SPOTIFY_TOKEN_URL, {
+        res = await executeSpotifyHttp(SPOTIFY_TOKEN_URL, {
           method: "POST",
           headers: {
             Authorization: `Basic ${basic}`,
             "Content-Type": "application/x-www-form-urlencoded",
           },
           body: new URLSearchParams({ grant_type: "client_credentials" }).toString(),
-          signal: AbortSignal.timeout(8000),
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "Network request to Spotify token endpoint failed";
+        const msg = formatTransportError(err);
         this.lastAuthStatus = undefined;
+        this.networkErrorUntil = Date.now() + SPOTIFY_NETWORK_COOLDOWN_MS;
         this.lastError = {
           errorType: "network_error",
           message: msg,
@@ -378,11 +503,12 @@ export class SpotifyProvider implements MusicProvider {
       }
 
       this.lastAuthStatus = res.status;
+      this.networkErrorUntil = 0;
 
       if (!res.ok) {
         this.tokenCache = null;
-        const rawMessage = await readSafeSpotifyError(res);
-        const retryHeader = Number(res.headers.get("retry-after") || 0) || undefined;
+        const rawMessage = readSafeSpotifyError(res.status, res.statusText, res.text);
+        const retryHeader = res.retryAfter;
         if (res.status === 429 && retryHeader) {
           this.rateLimitedUntil = Date.now() + retryHeader * 1000;
         }
@@ -412,7 +538,12 @@ export class SpotifyProvider implements MusicProvider {
         });
       }
 
-      const data = (await res.json()) as { access_token?: unknown; expires_in?: unknown };
+      let data: { access_token?: unknown; expires_in?: unknown };
+      try {
+        data = JSON.parse(res.text) as { access_token?: unknown; expires_in?: unknown };
+      } catch {
+        data = {};
+      }
       if (typeof data.access_token !== "string" || !data.access_token.trim()) {
         const msg = "Spotify token endpoint succeeded but did not return a valid access_token.";
         logSafeSpotifyEvent({
@@ -505,14 +636,15 @@ export class SpotifyProvider implements MusicProvider {
 
     const auth = await this.getAccessToken(false);
 
-    let res: Response;
+    let res: RawSpotifyHttpResponse;
     try {
-      res = await fetch(endpoint, {
+      res = await executeSpotifyHttp(endpoint, {
+        method: "GET",
         headers: { Authorization: `Bearer ${auth.token}` },
-        signal: AbortSignal.timeout(8000),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Network error contacting Spotify Web API";
+      const msg = formatTransportError(err);
+      this.networkErrorUntil = Date.now() + 45_000;
       this.lastError = {
         errorType: "network_error",
         message: msg,
@@ -543,8 +675,8 @@ export class SpotifyProvider implements MusicProvider {
     }
 
     if (!res.ok) {
-      const rawMessage = await readSafeSpotifyError(res);
-      const retryHeader = Number(res.headers.get("retry-after") || 0) || undefined;
+      const rawMessage = readSafeSpotifyError(res.status, res.statusText, res.text);
+      const retryHeader = res.retryAfter;
       if (res.status === 429 && retryHeader) {
         this.rateLimitedUntil = Date.now() + retryHeader * 1000;
       }
@@ -584,8 +716,20 @@ export class SpotifyProvider implements MusicProvider {
       });
     }
 
-    const data = (await res.json()) as T;
+    let data: T;
+    try {
+      data = JSON.parse(res.text) as T;
+    } catch {
+      throw new SpotifyApiError({
+        message: "Spotify Web API returned invalid JSON payload.",
+        statusCode: 502,
+        errorType: "upstream_error",
+        endpoint,
+        authStatus: auth.statusCode,
+      });
+    }
     this.forbiddenUntil = 0;
+    this.networkErrorUntil = 0;
     this.loggedForbiddenInWindow = false;
     this.lastError = null;
     return { data, statusCode: res.status, authStatus: auth.statusCode, endpoint };
@@ -1084,3 +1228,5 @@ export class SpotifyProvider implements MusicProvider {
     return track.license;
   }
 }
+
+export const sharedSpotifyProvider = new SpotifyProvider();

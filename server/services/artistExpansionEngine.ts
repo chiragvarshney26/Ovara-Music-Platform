@@ -9,6 +9,7 @@ import {
   getSpotifyProvider,
   getYouTubeProvider,
 } from "../providers/providerRegistry.ts";
+import { SpotifyApiError } from "../providers/spotifyProvider.ts";
 import type {
   AlbumDTO,
   ArtistDTO,
@@ -1032,15 +1033,18 @@ export async function importArtistDiscography(
           }
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "Spotify lookup failed";
-        providerFailures.push(`Spotify: ${msg}`);
-        recordProviderError({
-          provider: "spotify",
-          target: artistRec.name,
-          message: msg,
-          at: new Date().toISOString(),
-          retryable: true,
-        });
+        const spErr = err instanceof SpotifyApiError ? err : null;
+        if (!spErr || spErr.errorType !== "forbidden_restriction") {
+          const msg = err instanceof Error ? err.message : "Spotify lookup failed";
+          providerFailures.push(`Spotify: ${msg}`);
+          recordProviderError({
+            provider: "spotify",
+            target: artistRec.name,
+            message: msg,
+            at: new Date().toISOString(),
+            retryable: true,
+          });
+        }
       }
     }
   }

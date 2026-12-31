@@ -20,8 +20,9 @@ import { useAuth } from "../../context/AuthContext";
 import { useToast } from "../../context/ToastContext";
 import { OvaraLoader, OvaraLogo, PlayingWaveform } from "../../components/common/OvaraLogo";
 import { auth } from "../../services/firebase";
+import { toRenderableText } from "../../utils/errorUtils";
 
-export type AuthViewMode = "login" | "signup" | "forgot" | "verify";
+export type AuthViewMode = "login" | "signup" | "forgot" | "verify" | "action";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -106,6 +107,9 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
     register,
     signInWithGoogle,
     resetPassword,
+    verifyResetCode,
+    confirmNewPassword,
+    verifyEmailWithCode,
     resendVerificationEmail,
     refreshVerificationStatus,
     logout,
@@ -126,6 +130,17 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
   const [resetSentTo, setResetSentTo] = useState<string | null>(null);
   const [verificationResent, setVerificationResent] = useState(false);
+  const [actionEmail, setActionEmail] = useState<string | null>(null);
+  const [actionChecking, setActionChecking] = useState(false);
+  const [actionComplete, setActionComplete] = useState<"resetPassword" | "verifyEmail" | null>(null);
+
+  const actionParams = useMemo(() => {
+    const params = new URLSearchParams(location.search);
+    return {
+      actionMode: params.get("mode") || "",
+      oobCode: params.get("oobCode") || "",
+    };
+  }, [location.search]);
 
   const redirectTimeoutRef = useRef<number | null>(null);
   const redirectTarget = useMemo(() => {
@@ -147,9 +162,60 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
     };
   }, []);
 
+  // Handle Firebase email action links (/auth/action?mode=resetPassword|verifyEmail&oobCode=...)
+  useEffect(() => {
+    if (mode !== "action") return;
+    const { actionMode, oobCode } = actionParams;
+    if (!oobCode) {
+      setLocalError("Invalid or incomplete link. Please request a fresh link.");
+      return;
+    }
+
+    let active = true;
+    setActionChecking(true);
+    setLocalError(null);
+    clearAuthError();
+
+    if (actionMode === "resetPassword") {
+      verifyResetCode(oobCode)
+        .then((resolvedEmail) => {
+          if (!active) return;
+          if (resolvedEmail) {
+            setActionEmail(resolvedEmail);
+            setEmail(resolvedEmail);
+          }
+        })
+        .finally(() => {
+          if (active) setActionChecking(false);
+        });
+    } else if (actionMode === "verifyEmail") {
+      verifyEmailWithCode(oobCode)
+        .then((ok) => {
+          if (!active) return;
+          if (ok) {
+            setActionComplete("verifyEmail");
+            showToast("Email verified", "success");
+          }
+        })
+        .finally(() => {
+          if (active) setActionChecking(false);
+        });
+    } else {
+      setLocalError("Unsupported authentication action link.");
+      setActionChecking(false);
+    }
+
+    return () => {
+      active = false;
+    };
+    // Run when entering action mode or changing query params
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, actionParams.actionMode, actionParams.oobCode]);
+
   // Redirect authenticated, verified users cleanly into OVARA; show verify view if email is unverified
   useEffect(() => {
     if (!authReady) return;
+    if (mode === "action") return;
     if (isAuthenticated && needsEmailVerification && mode !== "verify") {
       setMode("verify");
       return;
@@ -171,6 +237,8 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
     setSuccessNotice(null);
     setResetSentTo(null);
     setVerificationResent(false);
+    setActionComplete(null);
+    setActionEmail(null);
     setTouched({});
     setShowPassword(false);
     setShowConfirmPassword(false);
@@ -181,9 +249,10 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
       signup: "/signup",
       forgot: "/forgot-password",
       verify: "/login",
+      action: "/auth/action",
     };
     const targetPath = routeMap[nextMode];
-    if (location.pathname !== targetPath && nextMode !== "verify") {
+    if (location.pathname !== targetPath && nextMode !== "verify" && nextMode !== "action") {
       navigate(`${targetPath}${location.search}`, { replace: true });
     }
   };
@@ -204,8 +273,8 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
       }
     }
 
-    if (mode === "signup") {
-      if (fullName.trim().length < 2) {
+    if (mode === "signup" || (mode === "action" && actionParams.actionMode === "resetPassword")) {
+      if (mode === "signup" && fullName.trim().length < 2) {
         errs.fullName = "Enter your full name (at least 2 characters).";
       }
       if (!password) {
@@ -221,7 +290,7 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
     }
 
     return errs;
-  }, [mode, fullName, email, password, confirmPassword]);
+  }, [mode, actionParams.actionMode, fullName, email, password, confirmPassword]);
 
   const passwordStrength = useMemo(() => evaluatePasswordStrength(password), [password]);
 
@@ -353,10 +422,57 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
 
     setSubmitting(true);
     try {
-      const ok = await resetPassword(email.trim());
+      const targetEmail = email.trim();
+      const ok = await resetPassword(targetEmail);
       if (ok) {
-        setResetSentTo(email.trim());
-        showToast("Password reset link sent", "success");
+        setResetSentTo(targetEmail);
+        showToast("Password reset request processed", "success");
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResendResetLink = async () => {
+    if (submitting || loading || !resetSentTo) return;
+    clearAuthError();
+    setLocalError(null);
+    setSubmitting(true);
+    try {
+      const ok = await resetPassword(resetSentTo);
+      if (ok) {
+        showToast("Reset email sent again", "success");
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirmNewPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting || loading) return;
+
+    setTouched({ password: true, confirmPassword: true });
+    clearAuthError();
+    setLocalError(null);
+
+    if (fieldErrors.password || fieldErrors.confirmPassword) {
+      setLocalError(fieldErrors.password || fieldErrors.confirmPassword);
+      return;
+    }
+    if (!actionParams.oobCode) {
+      setLocalError("Missing reset code. Request a new password reset link.");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const ok = await confirmNewPassword(actionParams.oobCode, password);
+      if (ok) {
+        setActionComplete("resetPassword");
+        setPassword("");
+        setConfirmPassword("");
+        showToast("Password updated! You can sign in now.", "success");
       }
     } finally {
       setSubmitting(false);
@@ -409,7 +525,10 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
     }
   };
 
-  const activeError = localError || authError;
+  const rawActiveError = localError || authError;
+  const activeError = rawActiveError
+    ? toRenderableText(rawActiveError, "Authentication failed. Please try again.")
+    : null;
   const isBusy = submitting || loading;
 
   if (!authReady) {
@@ -1126,34 +1245,63 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
                   )}
 
                   {resetSentTo ? (
-                    <div className="space-y-5">
-                      <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-2">
+                    <div className="space-y-4">
+                      <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-2.5">
                         <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300 font-semibold text-sm">
                           <CheckCircle2 className="w-4 h-4 shrink-0" />
-                          <span>Reset link sent</span>
+                          <span>Reset request submitted</span>
                         </div>
                         <p className="text-xs sm:text-sm text-[#4A4A4A] dark:text-[#CFCFCF] leading-relaxed">
-                          We sent password reset instructions to{" "}
-                          <strong className="text-[#111111] dark:text-white">{resetSentTo}</strong>. Check your inbox and spam folder.
+                          If an Email &amp; Password account exists for{" "}
+                          <strong className="text-[#111111] dark:text-white">{resetSentTo}</strong>, a reset link from{" "}
+                          <span className="font-mono text-[11px]">noreply@gen-lang-client-0588448884.firebaseapp.com</span>{" "}
+                          will arrive within 1–2 minutes.
                         </p>
+                        <ul className="text-xs text-[#555555] dark:text-[#B0B0B0] space-y-1 list-disc pl-4">
+                          <li>Check your <strong>Spam / Junk</strong> and <strong>Promotions</strong> folders.</li>
+                          <li>
+                            If you originally signed in with <strong>Google</strong> and never set a password, Firebase will not send a reset mail — sign in with Google below and add a password under <strong>Profile → Account Settings</strong>.
+                          </li>
+                        </ul>
                       </div>
 
                       <div className="flex flex-col sm:flex-row gap-2.5">
                         <button
                           type="button"
-                          onClick={() => switchMode("login")}
-                          className="flex-1 min-h-[46px] rounded-xl bg-[#FF1738] hover:bg-[#E5092B] text-white text-sm font-semibold transition-colors"
+                          onClick={handleResendResetLink}
+                          disabled={isBusy}
+                          className="flex-1 min-h-[44px] rounded-xl bg-[#FF1738] hover:bg-[#E5092B] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
                         >
-                          Back to Sign In
+                          {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                          <span>Resend Link</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => setResetSentTo(null)}
-                          className="px-4 min-h-[46px] rounded-xl bg-black/[0.06] hover:bg-black/[0.11] text-[#111111] dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-sm font-medium dark:text-white transition-colors"
+                          className="px-4 min-h-[44px] rounded-xl bg-black/[0.06] hover:bg-black/[0.11] text-[#111111] dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-xs sm:text-sm font-medium dark:text-white transition-colors"
                         >
-                          Send Again
+                          Change Email
                         </button>
                       </div>
+
+                      <button
+                        type="button"
+                        onClick={handleGoogleContinue}
+                        disabled={isBusy}
+                        className="w-full min-h-[46px] rounded-xl bg-[#111111] hover:bg-[#2A2A2A] dark:bg-white dark:hover:bg-white/90 disabled:opacity-60 text-white dark:text-[#0D0D0D] text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-colors"
+                      >
+                        <GoogleMark />
+                        <span>Continue with Google Instead</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => switchMode("login")}
+                        className="w-full min-h-[40px] text-xs font-medium text-[#666666] hover:text-[#111111] dark:text-[#A1A1A1] dark:hover:text-white inline-flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Back to Sign In</span>
+                      </button>
                     </div>
                   ) : (
                     <form onSubmit={handleForgotSubmit} noValidate className="space-y-4">
@@ -1207,6 +1355,16 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
                           <span>Send Reset Link</span>
                         )}
                       </motion.button>
+
+                      <button
+                        type="button"
+                        onClick={handleGoogleContinue}
+                        disabled={isBusy}
+                        className="w-full min-h-[44px] rounded-xl bg-[#111111] hover:bg-[#2A2A2A] dark:bg-white dark:hover:bg-white/90 disabled:opacity-60 text-white dark:text-[#0D0D0D] text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <GoogleMark />
+                        <span>Signed up with Google? Continue with Google</span>
+                      </button>
 
                       <button
                         type="button"
@@ -1314,6 +1472,190 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: AuthViewMode
                       Sign out &amp; use a different account
                     </button>
                   </div>
+                </motion.div>
+              )}
+
+              {/* ==================== EMAIL ACTION HANDLER (/auth/action) ==================== */}
+              {mode === "action" && (
+                <motion.div
+                  key="auth-action"
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -10 }}
+                  transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+                  className="space-y-6"
+                >
+                  {actionChecking ? (
+                    <div className="py-10 flex flex-col items-center justify-center gap-4 text-center">
+                      <OvaraLoader size="md" />
+                      <p className="text-sm text-[#666666] dark:text-[#A1A1A1]">
+                        Verifying your link...
+                      </p>
+                    </div>
+                  ) : actionComplete === "verifyEmail" ? (
+                    <div className="space-y-5">
+                      <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-2">
+                        <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300 font-semibold text-sm">
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>Email verified</span>
+                        </div>
+                        <p className="text-xs sm:text-sm text-[#4A4A4A] dark:text-[#CFCFCF]">
+                          Your email address has been confirmed and cloud library sync is now enabled.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => navigate(redirectTarget, { replace: true })}
+                        className="w-full min-h-[48px] rounded-xl bg-[#FF1738] hover:bg-[#E5092B] text-white text-sm font-semibold transition-colors"
+                      >
+                        Continue to OVARA
+                      </button>
+                    </div>
+                  ) : actionComplete === "resetPassword" ? (
+                    <div className="space-y-5">
+                      <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-2">
+                        <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300 font-semibold text-sm">
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>Password updated</span>
+                        </div>
+                        <p className="text-xs sm:text-sm text-[#4A4A4A] dark:text-[#CFCFCF]">
+                          Your password has been reset. You can now sign in with your new password.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => switchMode("login")}
+                        className="w-full min-h-[48px] rounded-xl bg-[#FF1738] hover:bg-[#E5092B] text-white text-sm font-semibold transition-colors"
+                      >
+                        Sign In with New Password
+                      </button>
+                    </div>
+                  ) : actionParams.actionMode === "resetPassword" && actionEmail ? (
+                    <>
+                      <div className="space-y-1.5">
+                        <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#111111] dark:text-white tracking-tight">
+                          Set New Password
+                        </h1>
+                        <p className="text-sm text-[#666666] dark:text-[#A1A1A1]">
+                          Create a new password for{" "}
+                          <strong className="text-[#111111] dark:text-white">{actionEmail}</strong>.
+                        </p>
+                      </div>
+
+                      {activeError && (
+                        <div
+                          role="alert"
+                          className="flex items-start gap-2.5 p-3.5 rounded-xl bg-[#FFF2F4] dark:bg-[#220C10] border border-[#FF1738]/40 dark:border-[#FF1738]/35 text-xs sm:text-sm text-[#111111] dark:text-white/90"
+                        >
+                          <AlertCircle className="w-4 h-4 text-[#FF1738] shrink-0 mt-0.5" />
+                          <span>{activeError}</span>
+                        </div>
+                      )}
+
+                      <form onSubmit={handleConfirmNewPasswordSubmit} noValidate className="space-y-4">
+                        <div className="space-y-1.5">
+                          <label htmlFor="action-password" className="block text-xs font-medium text-[#4A4A4A] dark:text-[#CFCFCF]">
+                            New Password
+                          </label>
+                          <div className="flex items-center gap-3 min-h-[48px] px-3.5 rounded-xl bg-[#F5F5F5] dark:bg-[#0D0D0D] border border-black/[0.1] dark:border-white/[0.1] focus-within:border-[#FF1738] focus-within:ring-2 focus-within:ring-[#FF1738]/20">
+                            <Lock className="w-4 h-4 text-[#666666] dark:text-[#8E8E8E] shrink-0" />
+                            <input
+                              id="action-password"
+                              type={showPassword ? "text" : "password"}
+                              autoComplete="new-password"
+                              value={password}
+                              onChange={(e) => setPassword(e.target.value)}
+                              onBlur={() => setTouched((p) => ({ ...p, password: true }))}
+                              placeholder="Minimum 8 characters"
+                              required
+                              className="w-full bg-transparent text-sm sm:text-[15px] text-[#111111] dark:text-white focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowPassword((v) => !v)}
+                              aria-label={showPassword ? "Hide password" : "Show password"}
+                              className="w-9 h-9 -mr-1.5 flex items-center justify-center rounded-lg text-[#666666] dark:text-[#8E8E8E]"
+                            >
+                              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                            </button>
+                          </div>
+                          {touched.password && fieldErrors.password && (
+                            <p className="text-xs text-[#D91028] dark:text-[#FF4D64]">{fieldErrors.password}</p>
+                          )}
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label htmlFor="action-confirm-password" className="block text-xs font-medium text-[#4A4A4A] dark:text-[#CFCFCF]">
+                            Confirm New Password
+                          </label>
+                          <div className="flex items-center gap-3 min-h-[48px] px-3.5 rounded-xl bg-[#F5F5F5] dark:bg-[#0D0D0D] border border-black/[0.1] dark:border-white/[0.1] focus-within:border-[#FF1738] focus-within:ring-2 focus-within:ring-[#FF1738]/20">
+                            <Lock className="w-4 h-4 text-[#666666] dark:text-[#8E8E8E] shrink-0" />
+                            <input
+                              id="action-confirm-password"
+                              type={showConfirmPassword ? "text" : "password"}
+                              autoComplete="new-password"
+                              value={confirmPassword}
+                              onChange={(e) => setConfirmPassword(e.target.value)}
+                              onBlur={() => setTouched((p) => ({ ...p, confirmPassword: true }))}
+                              placeholder="Re-enter new password"
+                              required
+                              className="w-full bg-transparent text-sm sm:text-[15px] text-[#111111] dark:text-white focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowConfirmPassword((v) => !v)}
+                              aria-label={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
+                              className="w-9 h-9 -mr-1.5 flex items-center justify-center rounded-lg text-[#666666] dark:text-[#8E8E8E]"
+                            >
+                              {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                            </button>
+                          </div>
+                          {touched.confirmPassword && fieldErrors.confirmPassword && (
+                            <p className="text-xs text-[#D91028] dark:text-[#FF4D64]">{fieldErrors.confirmPassword}</p>
+                          )}
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={isBusy}
+                          className="w-full min-h-[48px] rounded-xl bg-[#FF1738] hover:bg-[#E5092B] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                        >
+                          {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <span>Save New Password</span>}
+                        </button>
+                      </form>
+                    </>
+                  ) : (
+                    <div className="space-y-5">
+                      <h1 className="font-display text-2xl font-bold text-[#111111] dark:text-white">
+                        Link Expired or Invalid
+                      </h1>
+                      {activeError && (
+                        <div
+                          role="alert"
+                          className="flex items-start gap-2.5 p-3.5 rounded-xl bg-[#FFF2F4] dark:bg-[#220C10] border border-[#FF1738]/40 text-xs sm:text-sm text-[#111111] dark:text-white/90"
+                        >
+                          <AlertCircle className="w-4 h-4 text-[#FF1738] shrink-0 mt-0.5" />
+                          <span>{activeError}</span>
+                        </div>
+                      )}
+                      <div className="flex flex-col gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => switchMode("forgot")}
+                          className="w-full min-h-[46px] rounded-xl bg-[#FF1738] hover:bg-[#E5092B] text-white text-sm font-semibold transition-colors"
+                        >
+                          Request a New Reset Link
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => switchMode("login")}
+                          className="w-full min-h-[44px] rounded-xl bg-black/[0.06] hover:bg-black/[0.11] dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-sm font-medium text-[#111111] dark:text-white transition-colors"
+                        >
+                          Back to Sign In
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>

@@ -135,7 +135,7 @@ export function DesktopPlayerBar() {
 
           <button
             type="button"
-            onClick={prevTrack}
+            onClick={() => prevTrack(true)}
             aria-label="Previous track"
             className="w-9 h-9 flex items-center justify-center rounded-lg text-[#111111] hover:bg-black/[0.05] dark:text-white dark:hover:bg-white/[0.06] transition-colors"
           >
@@ -159,7 +159,7 @@ export function DesktopPlayerBar() {
 
           <button
             type="button"
-            onClick={nextTrack}
+            onClick={() => nextTrack(true)}
             aria-label="Next track"
             className="w-9 h-9 flex items-center justify-center rounded-lg text-[#111111] hover:bg-black/[0.05] dark:text-white dark:hover:bg-white/[0.06] transition-colors"
           >

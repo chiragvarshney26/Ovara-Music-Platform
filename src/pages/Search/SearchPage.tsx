@@ -286,9 +286,9 @@ export function SearchPage() {
                 <Link
                   key={cat.id}
                   to={`/explore?category=${cat.id}`}
-                  className="p-4 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] hover:border-[#FF253A]/40 transition-colors shadow-xs dark:shadow-none"
+                  className="min-w-0 overflow-hidden p-4 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] hover:border-[#FF253A]/40 transition-colors shadow-xs dark:shadow-none"
                 >
-                  <p className="font-display text-base font-semibold text-[#111111] dark:text-white">{cat.label}</p>
+                  <p className="font-display text-base font-semibold text-[#111111] dark:text-white truncate">{cat.label}</p>
                   <p className="text-xs text-[#666666] dark:text-[#A1A1A1] mt-1 line-clamp-1">{cat.description}</p>
                 </Link>
               ))}
@@ -383,7 +383,7 @@ export function SearchPage() {
                         key={artist.id}
                         type="button"
                         onClick={() => setArtistFilter(artist.name)}
-                        className="group p-3 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] text-center transition-colors shadow-xs dark:shadow-none"
+                        className="group min-w-0 w-full overflow-hidden p-3 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] text-center transition-colors shadow-xs dark:shadow-none"
                       >
                         <ArtistAvatar
                           src={artist.profileImage || artist.coverUrl}
@@ -408,7 +408,7 @@ export function SearchPage() {
                       <Link
                         key={album.id}
                         to={`/albums?album=${encodeURIComponent(album.id)}`}
-                        className="p-2.5 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] transition-colors shadow-xs dark:shadow-none"
+                        className="min-w-0 w-full overflow-hidden p-2.5 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] transition-colors shadow-xs dark:shadow-none"
                       >
                         <div className="aspect-square rounded-xl overflow-hidden mb-2.5 bg-[#EAEAEA] dark:bg-[#191919]">
                           <Artwork src={album.coverUrl} alt={album.title} className="w-full h-full" />
@@ -435,7 +435,7 @@ export function SearchPage() {
                       <Link
                         key={pl.id}
                         to={`/playlists/${pl.slug}`}
-                        className="flex items-center gap-3 p-3 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] transition-colors shadow-xs dark:shadow-none"
+                        className="min-w-0 w-full overflow-hidden flex items-center gap-3 p-3 rounded-2xl bg-white dark:bg-[#121212] hover:bg-[#F0F0F0] dark:hover:bg-[#191919] border border-black/[0.08] dark:border-white/[0.06] transition-colors shadow-xs dark:shadow-none"
                       >
                         <Artwork src={pl.coverUrl} alt={pl.title} className="w-12 h-12 rounded-xl shrink-0" />
                         <div className="min-w-0 flex-1">

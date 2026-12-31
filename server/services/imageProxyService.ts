@@ -29,6 +29,7 @@ const ALLOWED_IMAGE_HOSTS = new Set([
   "i.scdn.co",
   "usercontent.jamendo.com",
   "imgjam.com",
+  "ik.imagekit.io",
 ]);
 
 export type TargetImageFormat = "avif" | "webp" | "jpeg";

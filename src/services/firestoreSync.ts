@@ -6,6 +6,7 @@ import {
   getCountFromServer,
   getDoc,
   getDocs,
+  increment,
   limit,
   orderBy,
   query,
@@ -96,6 +97,46 @@ function clampPortraitUrl(value: unknown, maxLen: number): string {
 const knownEventDocPaths = new Set<string>();
 const knownRecapDocPaths = new Set<string>();
 const recapHasOpenedCache = new Set<string>();
+const knownProfilePrefPaths = new Set<string>();
+const knownStatsDocPaths = new Set<string>();
+
+function clampAvatarUrl(value: unknown): string {
+  const str = typeof value === "string" ? value.trim() : "";
+  if (!str) return "";
+  if (/^https?:\/\/.+/i.test(str)) {
+    return clampUrl(str, 500);
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(str)) {
+    return str.length <= 65000 ? str : "";
+  }
+  return "";
+}
+
+function sanitizeUsername(value: unknown, fallback = "listener"): string {
+  const cleaned = (typeof value === "string" ? value : "")
+    .trim()
+    .replace(/^@+/, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9._]/g, "")
+    .slice(0, 40);
+  return cleaned || fallback;
+}
+
+function sanitizeStringList(value: unknown, maxItems: number, maxItemLen = 80): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of value) {
+    const clean = clampStr(entry, maxItemLen, "");
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
 
 function clampNum(value: unknown, min: number, max: number, fallback = 0): number {
   const n = Number(value);
@@ -263,6 +304,181 @@ export async function ensureUserProfileDocs(fbUser: User): Promise<void> {
 
   pendingProfileSync.set(uid, task);
   return task;
+}
+
+export interface CloudProfilePreferences {
+  displayName: string;
+  username: string;
+  bio: string;
+  avatarUrl: string;
+  favoriteArtists: string[];
+  preferredGenres: string[];
+  preferredLanguages: string[];
+  followedArtists: string[];
+  notifications: {
+    trendingAlerts: boolean;
+    playlistUpdates: boolean;
+    aiDjSuggestions: boolean;
+  };
+  privacy: {
+    privateListening: boolean;
+    showListeningActivity: boolean;
+    personalizedMixes: boolean;
+  };
+}
+
+export interface CloudUserProfileResult {
+  displayName?: string;
+  photoURL?: string;
+  preferences?: CloudProfilePreferences;
+}
+
+export async function loadUserProfileFromFirestore(
+  uid: string
+): Promise<CloudUserProfileResult | null> {
+  const safeUid = toFirestoreDocId(uid);
+  const userPath = `users/${safeUid}`;
+  const prefPath = `users/${safeUid}/profile/preferences`;
+
+  try {
+    return await withOfflineRetry(async () => {
+      const [userSnap, prefSnap] = await Promise.all([
+        getDoc(doc(db, "users", safeUid)),
+        getDoc(doc(db, "users", safeUid, "profile", "preferences")),
+      ]);
+
+      if (!userSnap.exists() && !prefSnap.exists()) {
+        return null;
+      }
+
+      const userData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : {};
+      let preferences: CloudProfilePreferences | undefined;
+
+      if (prefSnap.exists()) {
+        knownProfilePrefPaths.add(prefPath);
+        const p = prefSnap.data() as Record<string, unknown>;
+        const notif = (p.notifications || {}) as Record<string, unknown>;
+        const priv = (p.privacy || {}) as Record<string, unknown>;
+        preferences = {
+          displayName: clampStr(p.displayName, 80, clampStr(userData.displayName, 80, "OVARA Listener")),
+          username: sanitizeUsername(p.username, "listener"),
+          bio: clampStr(p.bio, 240, ""),
+          avatarUrl: clampAvatarUrl(p.avatarUrl),
+          favoriteArtists: sanitizeStringList(p.favoriteArtists, 25, 80),
+          preferredGenres: sanitizeStringList(p.preferredGenres, 20, 60),
+          preferredLanguages: sanitizeStringList(p.preferredLanguages, 20, 40),
+          followedArtists: sanitizeStringList(p.followedArtists, 60, 80),
+          notifications: {
+            trendingAlerts: typeof notif.trendingAlerts === "boolean" ? notif.trendingAlerts : true,
+            playlistUpdates: typeof notif.playlistUpdates === "boolean" ? notif.playlistUpdates : true,
+            aiDjSuggestions: typeof notif.aiDjSuggestions === "boolean" ? notif.aiDjSuggestions : true,
+          },
+          privacy: {
+            privateListening: typeof priv.privateListening === "boolean" ? priv.privateListening : false,
+            showListeningActivity:
+              typeof priv.showListeningActivity === "boolean" ? priv.showListeningActivity : true,
+            personalizedMixes: typeof priv.personalizedMixes === "boolean" ? priv.personalizedMixes : true,
+          },
+        };
+      }
+
+      return {
+        displayName:
+          preferences?.displayName ||
+          (typeof userData.displayName === "string" && userData.displayName.trim()
+            ? userData.displayName.trim()
+            : undefined),
+        photoURL:
+          preferences !== undefined
+            ? preferences.avatarUrl
+            : typeof userData.photoURL === "string"
+            ? userData.photoURL
+            : undefined,
+        preferences,
+      };
+    });
+  } catch (error) {
+    if (isOfflineFirestoreError(error)) throw error;
+    handleFirestoreError(error, OperationType.GET, `${userPath} / ${prefPath}`);
+  }
+}
+
+export async function saveUserProfileToFirestore(
+  uid: string,
+  profile: CloudProfilePreferences
+): Promise<void> {
+  const safeUid = toFirestoreDocId(uid);
+  const userRef = doc(db, "users", safeUid);
+  const prefRef = doc(db, "users", safeUid, "profile", "preferences");
+  const prefPath = `users/${safeUid}/profile/preferences`;
+
+  const displayName = clampStr(profile.displayName, 80, "OVARA Listener");
+  const safeAvatar = clampAvatarUrl(profile.avatarUrl);
+  const userDocPhotoUrl = /^https?:\/\//i.test(safeAvatar) ? clampUrl(safeAvatar, 500) : "";
+
+  const mutablePrefs = {
+    displayName,
+    username: sanitizeUsername(profile.username, "listener"),
+    bio: clampStr(profile.bio, 240, ""),
+    avatarUrl: safeAvatar,
+    favoriteArtists: sanitizeStringList(profile.favoriteArtists, 25, 80),
+    preferredGenres: sanitizeStringList(profile.preferredGenres, 20, 60),
+    preferredLanguages: sanitizeStringList(profile.preferredLanguages, 20, 40),
+    followedArtists: sanitizeStringList(profile.followedArtists, 60, 80),
+    notifications: {
+      trendingAlerts: Boolean(profile.notifications?.trendingAlerts),
+      playlistUpdates: Boolean(profile.notifications?.playlistUpdates),
+      aiDjSuggestions: Boolean(profile.notifications?.aiDjSuggestions),
+    },
+    privacy: {
+      privateListening: Boolean(profile.privacy?.privateListening),
+      showListeningActivity: Boolean(profile.privacy?.showListeningActivity),
+      personalizedMixes: Boolean(profile.privacy?.personalizedMixes),
+    },
+  };
+
+  try {
+    await withOfflineRetry(async () => {
+      const [userSnap, prefSnap] = await Promise.all([getDoc(userRef), getDoc(prefRef)]);
+      const batch = writeBatch(db);
+
+      if (!userSnap.exists()) {
+        batch.set(userRef, {
+          uid: safeUid,
+          displayName,
+          photoURL: userDocPhotoUrl,
+          joinedYear: String(new Date().getFullYear()),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.update(userRef, {
+          displayName,
+          photoURL: userDocPhotoUrl,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (!prefSnap.exists()) {
+        batch.set(prefRef, {
+          ownerId: safeUid,
+          ...mutablePrefs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.update(prefRef, {
+          ...mutablePrefs,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      knownProfilePrefPaths.add(prefPath);
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, prefPath);
+  }
 }
 
 export async function loadLikedSongsFromFirestore(uid: string): Promise<Song[]> {
@@ -1338,5 +1554,93 @@ export async function markUnfoldedOpenedInFirestore(uid: string, year: number): 
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function loadListeningStatsFromFirestore(uid: string): Promise<number | null> {
+  const safeUid = toFirestoreDocId(uid);
+  const path = `users/${safeUid}/stats/listening`;
+  try {
+    return await withOfflineRetry(async () => {
+      const snap = await getDoc(doc(db, "users", safeUid, "stats", "listening"));
+      if (!snap.exists()) return null;
+      knownStatsDocPaths.add(path);
+      return clampNum(snap.data()?.totalListenedSeconds, 0, 1_000_000_000, 0);
+    });
+  } catch (error) {
+    if (isOfflineFirestoreError(error)) throw error;
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function incrementListeningTimeInFirestore(
+  uid: string,
+  deltaSeconds: number,
+  baselineSeconds = 0
+): Promise<void> {
+  const safeUid = toFirestoreDocId(uid);
+  const safeDelta = clampNum(deltaSeconds, 0, 86_400, 0);
+  const safeBaseline = clampNum(baselineSeconds, 0, 1_000_000_000, 0);
+  if (safeDelta <= 0 && safeBaseline <= 0) return;
+
+  const statsRef = doc(db, "users", safeUid, "stats", "listening");
+  const userRef = doc(db, "users", safeUid);
+  const path = `users/${safeUid}/stats/listening`;
+
+  try {
+    await withOfflineRetry(async () => {
+      if (knownStatsDocPaths.has(path) && safeDelta > 0) {
+        try {
+          await updateDoc(statsRef, {
+            totalListenedSeconds: increment(safeDelta),
+            updatedAt: serverTimestamp(),
+          });
+          return;
+        } catch (err) {
+          const code = (err as { code?: string })?.code || "";
+          if (!code.includes("not-found")) throw err;
+          knownStatsDocPaths.delete(path);
+        }
+      }
+
+      const statsSnap = await getDoc(statsRef);
+      if (statsSnap.exists()) {
+        knownStatsDocPaths.add(path);
+        if (safeDelta > 0) {
+          await updateDoc(statsRef, {
+            totalListenedSeconds: increment(safeDelta),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return;
+      }
+
+      const initialTotal = clampNum(safeBaseline + safeDelta, 0, 1_000_000_000, 0);
+      if (initialTotal <= 0) return;
+
+      const userSnap = await getDoc(userRef);
+      const batch = writeBatch(db);
+      if (!userSnap.exists()) {
+        const fbUser = auth.currentUser;
+        batch.set(userRef, {
+          uid: safeUid,
+          displayName: clampStr(fbUser?.displayName || fbUser?.email?.split("@")[0], 80, "Listener"),
+          photoURL: clampUrl(fbUser?.photoURL, 500),
+          joinedYear: String(new Date().getFullYear()),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      batch.set(statsRef, {
+        ownerId: safeUid,
+        totalListenedSeconds: initialTotal,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      knownStatsDocPaths.add(path);
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

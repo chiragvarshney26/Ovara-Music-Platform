@@ -4,6 +4,7 @@ import { ArrowRight, RefreshCw } from "lucide-react";
 import { ArtistAvatar } from "../common/ArtistAvatar";
 import { SongCard } from "../music/SongCard";
 import type { HomeArtistItem, Song } from "../../types/music";
+import { toRenderableText } from "../../utils/errorUtils";
 
 interface BecauseYouListenSectionProps {
   mode: "personalized" | "discovery";
@@ -114,7 +115,7 @@ export const BecauseYouListenSection = memo(function BecauseYouListenSection({
                 <p className="text-sm font-semibold text-[#111111] dark:text-white group-hover:text-[#FF1738] truncate transition-colors">
                   {artist.name}
                 </p>
-                <p className="text-xs text-[#666666] dark:text-[#999999] truncate mt-0.5">{artist.reason}</p>
+                <p className="text-xs text-[#666666] dark:text-[#999999] truncate mt-0.5">{toRenderableText(artist.reason)}</p>
               </div>
             </button>
           ))}

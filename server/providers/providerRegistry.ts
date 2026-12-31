@@ -1,5 +1,5 @@
 import { JamendoProvider } from "./jamendoProvider.ts";
-import { SpotifyProvider } from "./spotifyProvider.ts";
+import { sharedSpotifyProvider, SpotifyProvider } from "./spotifyProvider.ts";
 import { ITunesProvider } from "./itunesProvider.ts";
 import { YouTubeProvider } from "./youtubeProvider.ts";
 import type {
@@ -19,7 +19,7 @@ import {
 } from "../services/artistPortraitService.ts";
 
 const jamendo = new JamendoProvider();
-const spotify = new SpotifyProvider();
+const spotify = sharedSpotifyProvider;
 const itunes = new ITunesProvider();
 const youtube = new YouTubeProvider();
 

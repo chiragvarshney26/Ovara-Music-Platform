@@ -1,5 +1,6 @@
 import React from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
+import { normalizeErrorMessage } from "../../utils/errorUtils";
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -15,15 +16,24 @@ export class ErrorBoundary extends React.Component<
     this.state = { hasError: false, message: "" };
   }
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    let message = error.message || "An unexpected display error occurred.";
-    try {
-      const parsed = JSON.parse(message) as { error?: string; operationType?: string; path?: string };
-      if (parsed?.error && parsed?.operationType) {
-        message = `Database ${parsed.operationType} error${parsed.path ? ` (${parsed.path})` : ""}: ${parsed.error}`;
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    let message = normalizeErrorMessage(error, "An unexpected display error occurred.");
+    if (error instanceof Error && typeof error.message === "string") {
+      try {
+        const parsed = JSON.parse(error.message) as {
+          error?: unknown;
+          operationType?: unknown;
+          path?: unknown;
+        };
+        if (parsed && typeof parsed === "object" && parsed.error && parsed.operationType) {
+          const parsedErr = normalizeErrorMessage(parsed.error, "Database operation failed");
+          const op = typeof parsed.operationType === "string" ? parsed.operationType : "operation";
+          const path = typeof parsed.path === "string" && parsed.path ? ` (${parsed.path})` : "";
+          message = `Database ${op} error${path}: ${parsedErr}`;
+        }
+      } catch {
+        // Keep normalized message
       }
-    } catch {
-      // keep raw message
     }
     return {
       hasError: true,
@@ -31,12 +41,16 @@ export class ErrorBoundary extends React.Component<
     };
   }
 
-  componentDidCatch(error: Error) {
+  componentDidCatch(error: unknown) {
     console.error("OVARA ErrorBoundary caught:", error);
   }
 
   render() {
     if (this.state.hasError) {
+      const safeMessage = normalizeErrorMessage(
+        this.state.message,
+        "An unexpected display error occurred."
+      );
       return (
         <div className="min-h-[60vh] flex items-center justify-center p-6">
           <div className="max-w-md w-full rounded-3xl bg-white dark:bg-[#121212] border border-black/[0.09] dark:border-white/[0.1] p-7 text-center space-y-4 shadow-lg dark:shadow-none">
@@ -44,7 +58,7 @@ export class ErrorBoundary extends React.Component<
               <AlertTriangle className="w-6 h-6" />
             </div>
             <h2 className="font-display text-xl font-bold text-[#111111] dark:text-white">Something went wrong</h2>
-            <p className="text-sm text-[#666666] dark:text-[#A1A1A1] leading-relaxed">{this.state.message}</p>
+            <p className="text-sm text-[#666666] dark:text-[#A1A1A1] leading-relaxed">{safeMessage}</p>
             <button
               type="button"
               onClick={() => {

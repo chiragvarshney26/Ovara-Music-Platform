@@ -1,4 +1,5 @@
 import React from "react";
+import { toRenderableText } from "../../utils/errorUtils";
 
 interface EmptyStateProps {
   icon: React.ReactNode;
@@ -14,8 +15,12 @@ export function EmptyState({ icon, title, description, actionLabel, onAction }: 
       <div className="w-12 h-12 rounded-2xl bg-[#F4F4F4] dark:bg-[#191919] border border-black/[0.08] dark:border-white/[0.08] flex items-center justify-center text-[#666666] dark:text-[#A1A1A1] mb-4">
         {icon}
       </div>
-      <h3 className="font-display text-lg font-semibold text-[#111111] dark:text-white mb-1.5">{title}</h3>
-      <p className="text-sm text-[#666666] dark:text-[#A1A1A1] max-w-sm leading-relaxed">{description}</p>
+      <h3 className="font-display text-lg font-semibold text-[#111111] dark:text-white mb-1.5">
+        {toRenderableText(title, "Nothing to show")}
+      </h3>
+      <p className="text-sm text-[#666666] dark:text-[#A1A1A1] max-w-sm leading-relaxed">
+        {toRenderableText(description)}
+      </p>
       {actionLabel && onAction && (
         <button
           type="button"

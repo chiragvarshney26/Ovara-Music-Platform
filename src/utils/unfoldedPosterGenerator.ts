@@ -1,5 +1,6 @@
 import type { UnfoldedYearRecap } from "../types/unfolded";
 import { formatRecapDurationCompact } from "../services/unfoldedAnalytics";
+import { buildApiAssetUrl } from "./format";
 
 const CANVAS_WIDTH = 1080;
 const CANVAS_HEIGHT = 1920;
@@ -11,12 +12,12 @@ async function loadCorsSafeImage(rawUrl?: string): Promise<HTMLImageElement | nu
 
   const proxiedUrl = trimmed.startsWith("/")
     ? trimmed
-    : `/api/unfolded/poster-image?url=${encodeURIComponent(trimmed)}`;
+    : buildApiAssetUrl(`/unfolded/poster-image?url=${encodeURIComponent(trimmed)}`);
 
   try {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 7000);
-    const resp = await fetch(proxiedUrl, { signal: controller.signal });
+    const resp = await fetch(proxiedUrl, { signal: controller.signal, mode: "cors" });
     window.clearTimeout(timer);
     if (!resp.ok) return null;
     const blob = await resp.blob();
