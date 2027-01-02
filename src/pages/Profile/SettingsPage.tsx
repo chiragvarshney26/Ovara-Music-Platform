@@ -62,10 +62,10 @@ export function SettingsPage() {
         if (perm === "granted") {
           updateSettings({ shakeToClose: true });
           triggerHaptic("toggle");
-          showToast("Shake to close player enabled", "success");
+          showToast("Shake to quit playback enabled", "success");
         } else {
           updateSettings({ shakeToClose: false });
-          showToast("Motion access denied. Check Safari permissions to use Shake to Close.", "error");
+          showToast("Motion access denied. Check Safari permissions to use Shake to Quit.", "error");
         }
       } finally {
         setRequestingMotionPerm(false);
@@ -75,13 +75,13 @@ export function SettingsPage() {
 
     updateSettings({ shakeToClose: true });
     triggerHaptic("toggle");
-    showToast("Shake to close player enabled", "success");
+    showToast("Shake to quit playback enabled", "success");
   };
 
   const handleToggleShakeToClose = () => {
     if (shakeToCloseEnabled) {
       updateSettings({ shakeToClose: false });
-      showToast("Shake to close player disabled");
+      showToast("Shake to quit playback disabled");
       return;
     }
 
@@ -105,7 +105,7 @@ export function SettingsPage() {
 
     updateSettings({ shakeToClose: true });
     triggerHaptic("toggle");
-    showToast("Shake to close player enabled", "success");
+    showToast("Shake to quit playback enabled", "success");
   };
 
   const activeTheme: ThemeMode = settings.theme === "light" ? "light" : "dark";
@@ -388,17 +388,17 @@ export function SettingsPage() {
               <Smartphone className="w-4 h-4 text-[#FF1738] mt-0.5 shrink-0" />
               <div>
                 <p className="text-sm font-medium text-[#111111] dark:text-white">
-                  Shake to Close Player
+                  Shake to Quit Playback
                 </p>
                 <p className="text-xs text-[#666666] dark:text-[#A0A0A0] mt-0.5">
-                  Shake your phone while the full-screen player is open to minimize it. Playback continues in the mini-player.
+                  Shake your phone while music is playing to end the session, stop audio, and hide the player.
                 </p>
               </div>
             </div>
             <button
               type="button"
               role="switch"
-              aria-label="Shake to Close Player"
+              aria-label="Shake to Quit Playback"
               aria-checked={shakeToCloseEnabled}
               disabled={!motionSupported || !secureMotionContext || requestingMotionPerm}
               onClick={handleToggleShakeToClose}
@@ -439,7 +439,7 @@ export function SettingsPage() {
                 <p className="text-xs text-[#666666] dark:text-[#A0A0A0] leading-relaxed">
                   {motionPermission === "denied"
                     ? "Allow Motion & Orientation Access for this site in Safari or iOS Settings, then tap Enable Shake to try again."
-                    : "Tap Enable Shake to grant Safari motion sensor access. Motion is only checked while the full-screen player is open."}
+                    : "Tap Enable Shake to grant Safari motion sensor access. Motion is only checked while audio is playing."}
                 </p>
               </div>
               <button

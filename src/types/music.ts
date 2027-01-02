@@ -32,13 +32,37 @@ export interface LicenseInfo {
 
 export type TransitionPreset = "short" | "normal" | "extended";
 
+export type TransitionIntensity = "smooth" | "balanced" | "energetic";
+
 export type TransitionType =
   | "crossfade"
   | "beat_aligned"
   | "phrase_aligned"
   | "outro_to_intro"
   | "hook_to_hook"
-  | "energy_matched";
+  | "energy_matched"
+  | "smooth"
+  | "energetic"
+  | "dramatic";
+
+export interface DjTransitionPlan {
+  fromTrackId?: string;
+  toTrackId: string;
+  fromTitle?: string;
+  toTitle: string;
+  fromSectionLabel?: string;
+  toSectionLabel: string;
+  exitPointSec: number;
+  entryPointSec: number;
+  crossfadeDurationSec: number;
+  transitionStyle: TransitionType;
+  fadeCurve: "equal_power" | "s_curve" | "linear_dip";
+  bpmDelta: number | null;
+  harmonicScore: number | null;
+  vocalClashRisk: number;
+  instrumentalOverlap: boolean;
+  explanation: string;
+}
 
 export interface SongSection {
   id: string;
@@ -49,6 +73,7 @@ export interface SongSection {
     | "antara"
     | "pre_chorus"
     | "chorus"
+    | "hook"
     | "drop"
     | "rap"
     | "instrumental"
@@ -60,9 +85,23 @@ export interface SongSection {
   endSec: number;
   energyScore: number;
   vocalDensity: number;
+  vocalPresence?: number;
+  percussionScore?: number;
   verified: boolean;
   confidence: "verified_lyrics" | "verified_audio" | "estimated_unverified";
+  confidenceScore?: number;
   lyricPreview?: string;
+}
+
+export interface AvoidTuneSegment {
+  id: string;
+  startSec: number;
+  endSec: number;
+  sectionType: SongSection["type"];
+  label: string;
+  reason: string;
+  energyScore: number;
+  vocalPresence: number;
 }
 
 export interface AutoMixProviderCapabilities {
@@ -122,13 +161,19 @@ export interface Song {
   externalUrl?: string;
   // Optional AI DJ, Auto-Mix & Devotional annotations
   reason?: string;
+  aiReason?: string;
   bpm?: number;
   estimatedTempoBpm?: number;
   bpmSource?: "verified_audio" | "metadata" | "estimated" | "unknown";
+  bpmConfidence?: number;
+  tempoStability?: "steady" | "variable" | "rubato";
   musicalKey?: string;
   camelotKey?: string;
   energyScore?: number;
   danceabilityScore?: number;
+  dynamicRangeScore?: number;
+  percussionProfile?: "tabla_dhol" | "electronic_kick" | "acoustic_light" | "ambient" | "mixed";
+  isLiveRecording?: boolean;
   styleCluster?: string;
   transitionNote?: string;
   djPhase?: string;
@@ -141,8 +186,18 @@ export interface Song {
   activeSectionLabel?: string;
   activeSectionType?: SongSection["type"];
   activeSectionConfidence?: "verified_lyrics" | "verified_audio" | "estimated_unverified";
+  activeSectionConfidenceScore?: number;
+  overallConfidenceScore?: number;
+  analysisStatus?: "pending" | "analyzing" | "ready" | "fallback" | "failed";
+  analysisProvenance?: "verified_audio" | "verified_lyrics" | "metadata_estimated" | "manual_override";
+  waveformPeaks?: number[];
+  vocalActivityCurve?: number[];
+  beatGridSec?: number[];
+  phraseBoundariesSec?: number[];
   transitionType?: TransitionType;
   transitionDurationSec?: number;
+  transitionPlan?: DjTransitionPlan;
+  avoidSegments?: AvoidTuneSegment[];
   sections?: SongSection[];
   verifiedStructure?: boolean;
   agentMessage?: string;
@@ -292,7 +347,11 @@ export interface DjSessionPayload {
   selectedArtists?: string[];
   strictArtistsOnly?: boolean;
   transitionPreset?: TransitionPreset;
+  transitionIntensity?: TransitionIntensity;
+  crossfadeDurationSec?: number | null;
   playBestSection?: boolean;
+  avoidTuneEnabled?: boolean;
+  avoidStartingEnabled?: boolean;
   currentTrack?: Partial<
     Pick<
       Song,
@@ -324,8 +383,11 @@ export interface DjSessionResponse {
   artistDistribution?: Record<string, number>;
   limitationNotice?: string;
   transitionPreset?: TransitionPreset;
+  transitionIntensity?: TransitionIntensity;
   transitionDurationSec?: number;
   playBestSection?: boolean;
+  avoidTuneEnabled?: boolean;
+  avoidStartingEnabled?: boolean;
   title: string;
   summary: string;
   energyArc: string;

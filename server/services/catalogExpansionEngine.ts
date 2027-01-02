@@ -10,6 +10,7 @@ import {
 } from "./bhaktiService.ts";
 import { ingestSongsIntoCatalog } from "./catalogImporter.ts";
 import { auditAllHomeCollections } from "./homeFeedService.ts";
+import { classifyTrackMood, enrichSongWithMoodMetadata } from "./moodClassifier.ts";
 
 const NOISE_TITLE_REJECT_RE =
   /\b(karaoke|ringtone|status|shorts|whatsapp|reaction|tutorial|interview|podcast|news|trailer|teaser|making of|behind the scenes|8d audio|slowed\s*(?:&|\+|and)\s*reverb|jukebox|non\s*stop|nonstop|mashup|megamix|full\s+album|audio\s+jukebox|top\s+\d+|best\s+of|full\s+movie)\b/i;
@@ -447,25 +448,37 @@ export async function runPlaylistGapExpansionBatch(options?: {
         for (const s of ytSongs) {
           if (NOISE_TITLE_REJECT_RE.test(s.title)) continue;
           const { singer, cleanedTitle } = extractPrimaryPerformerFromYouTube(s, qItem.artistHint);
-          const nextGenre =
-            seed.slug === "sad-songs"
-              ? "Sad Bollywood"
-              : seed.slug === "2000s-bollywood"
-              ? "2000s Bollywood"
-              : seed.slug === "dance-hits"
-              ? "Dance Bollywood"
-              : seed.genre;
-
-          cleaned.push({
+          // Only use the seed's era/regional genre as a neutral fallback — never blindly stamp mood genres (Sad/Party/Dance/Workout) onto arbitrary YouTube results!
+          const candidateBase: SongDTO = {
             ...s,
             title: cleanedTitle,
             artist: singer,
             singer,
             artists: [singer],
             singers: [singer],
-            genre: nextGenre,
+            genre:
+              seed.slug === "sad-songs" ||
+              seed.slug === "party-anthems" ||
+              seed.slug === "dance-hits" ||
+              seed.slug === "workout-music" ||
+              seed.slug === "chill-music"
+                ? s.genre && !/music/i.test(s.genre)
+                  ? s.genre
+                  : "Bollywood"
+                : seed.slug === "2000s-bollywood"
+                ? "2000s Bollywood"
+                : seed.genre,
             language: seed.language,
-          });
+          };
+          const moodVerdict = classifyTrackMood(candidateBase);
+          // Skip obvious cross-mood junk when expanding a specific mood query
+          if (seed.slug === "sad-songs" && !moodVerdict.moodTags.includes("sad")) continue;
+          if (seed.slug === "party-anthems" && !moodVerdict.moodTags.includes("party")) continue;
+          if (seed.slug === "dance-hits" && !moodVerdict.moodTags.includes("dance")) continue;
+          if (seed.slug === "workout-music" && !moodVerdict.moodTags.includes("workout")) continue;
+          if (seed.slug === "chill-music" && !moodVerdict.moodTags.includes("chill")) continue;
+
+          cleaned.push(enrichSongWithMoodMetadata(candidateBase));
         }
 
         const ingested = ingestSongsIntoCatalog(cleaned);

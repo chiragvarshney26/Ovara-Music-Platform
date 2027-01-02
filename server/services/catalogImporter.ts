@@ -578,6 +578,7 @@ const catalogById = new Map<string, SongDTO>();
 const catalogByNormKey = new Map<string, string>();
 const catalogByIsrc = new Map<string, string>();
 const catalogByMbid = new Map<string, string>();
+const catalogByYoutubeId = new Map<string, string>();
 let centralizedBootstrapped = false;
 let mergedDuplicatesCounter = 0;
 
@@ -703,6 +704,9 @@ export function bootstrapCentralizedCatalog(): { total: number; playable: number
         if (dto.normalizedKey && !catalogByNormKey.has(dto.normalizedKey)) {
           catalogByNormKey.set(dto.normalizedKey, dto.id);
         }
+        if (dto.youtubeVideoId && !catalogByYoutubeId.has(dto.youtubeVideoId)) {
+          catalogByYoutubeId.set(dto.youtubeVideoId, dto.id);
+        }
       }
     }
     try {
@@ -819,10 +823,15 @@ function indexIdentifierKeys(song: SongDTO): void {
   if (song.normalizedKey) catalogByNormKey.set(song.normalizedKey, song.id);
   if (song.isrc) catalogByIsrc.set(song.isrc.toUpperCase(), song.id);
   if (song.recordingMbid) catalogByMbid.set(song.recordingMbid.toLowerCase(), song.id);
+  if (song.youtubeVideoId) catalogByYoutubeId.set(song.youtubeVideoId, song.id);
 }
 
 function findDuplicateTargetId(song: SongDTO): string | undefined {
   if (catalogById.has(song.id)) return song.id;
+  if (song.youtubeVideoId) {
+    const hit = catalogByYoutubeId.get(song.youtubeVideoId);
+    if (hit && catalogById.has(hit)) return hit;
+  }
   if (song.isrc) {
     const hit = catalogByIsrc.get(song.isrc.toUpperCase());
     if (hit && catalogById.has(hit)) return hit;
@@ -1100,6 +1109,7 @@ export function resolveCatalogDuplicates(): { beforeCount: number; afterCount: n
   catalogByNormKey.clear();
   catalogByIsrc.clear();
   catalogByMbid.clear();
+  catalogByYoutubeId.clear();
   let mergedCount = 0;
 
   for (const s of all) {

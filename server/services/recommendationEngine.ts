@@ -3,6 +3,7 @@ import { searchCatalogue } from "../providers/providerRegistry.ts";
 import type { SongDTO } from "../providers/types.ts";
 import { buildNormalizedKey, getAllCatalogSongsSnapshot } from "./catalogImporter.ts";
 import { classifyMusicContent } from "./musicContentVerifier.ts";
+import { classifyTrackMood } from "./moodClassifier.ts";
 
 export interface RecommendationWeights {
   sameSinger: number;
@@ -423,33 +424,14 @@ export function inferProfile(song: Partial<SongDTO> & { title?: string; artist?:
     }
   }
 
-  const moodTags = new Set<string>();
+  const moodResult = classifyTrackMood(song);
+  const moodTags = new Set<string>(moodResult.moodTags);
   const subgenres = new Set<string>(
     genreNorm
       .split(/[\s/,&-]+/)
       .map((t) => t.trim())
       .filter((t) => t.length >= 2)
   );
-
-  if (genreNorm.includes("party") || genreNorm.includes("dance") || /\b(party|dj|dance|club|nach|bhangra|disco|hookah|wedding|sangeet|item|badtameez|patola|karaoke)\b/.test(combinedText)) {
-    moodTags.add("party");
-    moodTags.add("dance");
-  }
-  if (genreNorm.includes("romantic") || /\b(love|ishq|pyaar|pyar|dil|mohabbat|aashiqui|sanam|jaan|tum hi|hum tum|tere|mera|raabta|channa|romantic|duet)\b/.test(combinedText)) {
-    moodTags.add("romantic");
-  }
-  if (genreNorm.includes("sad") || /\b(sad|judai|dard|tanhai|bewafa|aansu|alvida|breakup|heartbreak|tadap|bekhayali|agar tum saath)\b/.test(combinedText)) {
-    moodTags.add("sad");
-  }
-  if (genreNorm.includes("devotional") || genreNorm.includes("bhajan") || /\b(bhajan|aarti|chalisa|mantra|krishna|shiva|ram|hanuman|ganesh|sai|mata|bhakti|devotional|stotra)\b/.test(combinedText)) {
-    moodTags.add("devotional");
-  }
-  if (genreNorm.includes("punjabi") || /\b(punjabi|jatt|yaar|bhangra|gabru|patiala|chitta)\b/.test(combinedText)) {
-    moodTags.add("punjabi");
-  }
-  if (genreNorm.includes("lofi") || genreNorm.includes("chill") || genreNorm.includes("indie") || /\b(lofi|chill|acoustic|unplugged|sufi|indie|ambient|soft)\b/.test(combinedText)) {
-    moodTags.add("chill");
-  }
   if (musicalEra === "Retro") {
     moodTags.add("retro");
     moodTags.add("classic");
@@ -457,23 +439,9 @@ export function inferProfile(song: Partial<SongDTO> & { title?: string; artist?:
   if (musicalEra === "1990s") {
     moodTags.add("90s");
   }
-  if (moodTags.size === 0) {
-    if (ROMANTIC_SINGERS.has(credits.primarySinger)) moodTags.add("romantic");
-    else if (PARTY_SINGERS.has(credits.primarySinger)) moodTags.add("party");
-    else if (DEVOTIONAL_SINGERS.has(credits.primarySinger)) moodTags.add("devotional");
-    else moodTags.add("bollywood");
-  }
 
-  let energyTier: EnergyTier = "unknown";
-  if (moodTags.has("party") || moodTags.has("dance") || genreNorm.includes("edm") || genreNorm.includes("workout")) {
-    energyTier = "high";
-  } else if (moodTags.has("devotional") || moodTags.has("sad") || moodTags.has("chill") || genreNorm.includes("classical")) {
-    energyTier = "calm";
-  } else if (moodTags.has("romantic") || moodTags.has("90s") || moodTags.has("retro") || moodTags.has("bollywood") || moodTags.has("punjabi")) {
-    energyTier = "medium";
-  }
-
-  const bpm = typeof song.bpm === "number" && Number.isFinite(song.bpm) && song.bpm > 30 && song.bpm < 240 ? Math.round(song.bpm) : null;
+  const energyTier: EnergyTier = moodResult.energyTier;
+  const bpm = moodResult.bpm;
   const language = (song.language || (genreNorm.includes("punjabi") ? "Punjabi" : genreNorm.includes("english") || genreNorm.includes("hollywood") ? "English" : "Hindi")).trim();
   const isBollywoodHindi =
     /hindi|punjabi/i.test(language) ||

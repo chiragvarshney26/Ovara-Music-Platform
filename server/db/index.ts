@@ -264,6 +264,16 @@ export async function initDatabase(): Promise<void> {
         `ALTER TABLE artists ADD COLUMN IF NOT EXISTS image_quality_status VARCHAR(24) DEFAULT 'unknown'`,
         `ALTER TABLE artists ADD COLUMN IF NOT EXISTS crop_position JSONB NOT NULL DEFAULT '{"x":50,"y":20,"objectPosition":"50% 20%"}'::jsonb`,
         `ALTER TABLE artists ADD COLUMN IF NOT EXISTS last_image_verified_at TIMESTAMPTZ`,
+        `ALTER TABLE songs ADD COLUMN IF NOT EXISTS primary_mood VARCHAR(40)`,
+        `ALTER TABLE songs ADD COLUMN IF NOT EXISTS mood_tags TEXT[] NOT NULL DEFAULT '{}'`,
+        `ALTER TABLE songs ADD COLUMN IF NOT EXISTS bpm INTEGER`,
+        `ALTER TABLE songs ADD COLUMN IF NOT EXISTS energy_score INTEGER`,
+        `ALTER TABLE songs ADD COLUMN IF NOT EXISTS mood_confidence INTEGER`,
+        `ALTER TABLE songs ADD COLUMN IF NOT EXISTS preview_available BOOLEAN NOT NULL DEFAULT FALSE`,
+        `ALTER TABLE songs ADD COLUMN IF NOT EXISTS metadata_verification_status VARCHAR(24) NOT NULL DEFAULT 'unverified'`,
+        `ALTER TABLE songs ADD COLUMN IF NOT EXISTS mood_classified_at TIMESTAMPTZ`,
+        `CREATE INDEX IF NOT EXISTS idx_songs_primary_mood ON songs (primary_mood)`,
+        `CREATE INDEX IF NOT EXISTS idx_songs_mood_tags ON songs USING GIN (mood_tags)`,
         `CREATE INDEX IF NOT EXISTS idx_artists_image_verification ON artists (image_verification_status)`,
       ];
       for (const sql of migrations) {
@@ -992,6 +1002,7 @@ export interface SongSectionRecord {
     | "antara"
     | "pre_chorus"
     | "chorus"
+    | "hook"
     | "drop"
     | "rap"
     | "instrumental"
@@ -1003,8 +1014,11 @@ export interface SongSectionRecord {
   endSec: number;
   energyScore: number;
   vocalDensity: number;
+  vocalPresence?: number;
+  percussionScore?: number;
   verified: boolean;
   confidence: "verified_lyrics" | "verified_audio" | "estimated_unverified";
+  confidenceScore?: number;
   lyricPreview?: string;
 }
 

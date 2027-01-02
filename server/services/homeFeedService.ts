@@ -9,6 +9,7 @@ import {
 } from "./movieSoundtrackService.ts";
 import { inferProfile, normalizeArtistName, shareSimilarityCluster } from "./recommendationEngine.ts";
 import { getTrendingSections } from "./trendingService.ts";
+import { classifyTrackMood, enrichSongWithMoodMetadata, songMatchesMood, type MoodId } from "./moodClassifier.ts";
 
 export interface UserHistorySignalSong {
   id?: string;
@@ -117,22 +118,75 @@ function parseYear(song: SongDTO): number {
 }
 
 function isPlayableSong(song: SongDTO): boolean {
-  return Boolean(song.id && song.title && song.artist && (song.youtubeVideoId || song.audioUrl || song.playable !== false));
+  return Boolean(
+    song.id &&
+      song.title &&
+      song.artist &&
+      (song.youtubeVideoId || song.audioUrl)
+  );
+}
+
+function playbackPriorityRank(song: SongDTO): number {
+  if (song.fullPlaybackAvailable && song.playbackSource === "youtube_iframe") return 4;
+  if (song.fullPlaybackAvailable && song.playbackSource === "jamendo_stream") return 3;
+  if (song.fullPlaybackAvailable) return 3;
+  if (song.playbackType === "preview" || song.playbackSource === "itunes_preview" || song.isPreviewOnly) return 2;
+  return 1;
 }
 
 function dedupeSongs(songs: SongDTO[]): SongDTO[] {
-  const seenIds = new Set<string>();
-  const seenKeys = new Set<string>();
-  const out: SongDTO[] = [];
+  const bestByKey = new Map<string, SongDTO>();
+  const keyById = new Map<string, string>();
+  const keyByYt = new Map<string, string>();
+  const keyByIsrc = new Map<string, string>();
+
+  const buildNormKey = (s: SongDTO): string => {
+    const cleanTitle = s.title
+      .toLowerCase()
+      .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+      .replace(/[^a-z0-9]+/g, "")
+      .trim();
+    const firstArtist = (s.artist.split(/[,&]|\bfeat\.?\b|\bft\.?\b/i)[0] || s.artist)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "")
+      .trim();
+    return `${cleanTitle}::${firstArtist}`;
+  };
+
   for (const s of songs) {
-    if (!s?.id || seenIds.has(s.id)) continue;
-    const key = `${s.title.toLowerCase().replace(/[^a-z0-9]+/g, "")}::${s.artist.split(/[,&]/)[0].toLowerCase().replace(/[^a-z0-9]+/g, "")}`;
-    if (seenKeys.has(key)) continue;
-    seenIds.add(s.id);
-    seenKeys.add(key);
-    out.push(s);
+    if (!s?.id || !s.title || !s.artist) continue;
+    const normKey = buildNormKey(s);
+    const existingKey =
+      keyById.get(s.id) ||
+      (s.youtubeVideoId ? keyByYt.get(s.youtubeVideoId) : undefined) ||
+      (s.isrc ? keyByIsrc.get(s.isrc.toUpperCase()) : undefined) ||
+      (bestByKey.has(normKey) ? normKey : undefined);
+
+    if (existingKey) {
+      const existing = bestByKey.get(existingKey)!;
+      if (playbackPriorityRank(s) > playbackPriorityRank(existing)) {
+        // Keep winner's playback while preserving any richer existing artwork/metadata
+        const merged: SongDTO = {
+          ...s,
+          coverUrl: hasValidCover(s) ? s.coverUrl : existing.coverUrl,
+          album: s.album && s.album !== "Single" ? s.album : existing.album,
+          releaseDate: s.releaseDate || existing.releaseDate,
+          releaseYear: s.releaseYear || existing.releaseYear,
+          isrc: s.isrc || existing.isrc,
+        };
+        bestByKey.set(existingKey, merged);
+      }
+      keyById.set(s.id, existingKey);
+      if (s.youtubeVideoId) keyByYt.set(s.youtubeVideoId, existingKey);
+      if (s.isrc) keyByIsrc.set(s.isrc.toUpperCase(), existingKey);
+    } else {
+      bestByKey.set(normKey, s);
+      keyById.set(s.id, normKey);
+      if (s.youtubeVideoId) keyByYt.set(s.youtubeVideoId, normKey);
+      if (s.isrc) keyByIsrc.set(s.isrc.toUpperCase(), normKey);
+    }
   }
-  return out;
+  return Array.from(bestByKey.values());
 }
 
 function hasValidCover(song?: SongDTO): boolean {
@@ -168,7 +222,7 @@ const WORKOUT_REGEX = /\b(workout|gym|fitness|motivation|energy|energetic|beast|
 const CHILL_LOFI_REGEX = /\b(lofi|lo-fi|chill|chillout|downtempo|acoustic|unplugged|calm|peaceful|relax|sleep|midnight|rain|ambient|focus|study|meditation|instrumental|flute|sitar|piano|soft|soothing|sukoon|late night)\b/i;
 
 function isNotDevotional(song: SongDTO): boolean {
-  return !/devotional|bhakti|bhajan/i.test(song.genre || "") && !song.bhaktiCategory && !DEVOTIONAL_REGEX.test(haystack(song));
+  return !classifyTrackMood(song).isDevotional;
 }
 
 export const HOME_COLLECTIONS: HomeCollectionDef[] = [
@@ -224,14 +278,14 @@ export const HOME_COLLECTIONS: HomeCollectionDef[] = [
     title: "Romantic Hits",
     subtitle: "Velvet love ballads and soulful Bollywood duets.",
     categoryTag: "Romantic",
-    matcher: (s) => isNotDevotional(s) && (/romantic/i.test(s.genre || "") || ROMANTIC_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "romantic"),
   },
   {
     slug: "sad-songs",
     title: "Sad Songs",
     subtitle: "Heartfelt melodies for quiet late-night reflection.",
     categoryTag: "Heartbreak",
-    matcher: (s) => isNotDevotional(s) && (/sad/i.test(s.genre || "") || SAD_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "sad"),
   },
   {
     slug: "punjabi-hits",
@@ -239,28 +293,28 @@ export const HOME_COLLECTIONS: HomeCollectionDef[] = [
     subtitle: "Modern Punjabi hooks, bhangra grooves, and chart leaders.",
     categoryTag: "Punjabi",
     accentStyle: "punjabi",
-    matcher: (s) => isNotDevotional(s) && (/punjabi/i.test(s.language || "") || /punjabi/i.test(s.genre || "") || PUNJABI_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "punjabi"),
   },
   {
     slug: "haryanvi-hits",
     title: "Haryanvi Hits",
     subtitle: "High-energy Haryanvi folk-pop and regional favourites.",
     categoryTag: "Haryanvi",
-    matcher: (s) => isNotDevotional(s) && (/haryanvi/i.test(s.language || "") || /haryanvi/i.test(s.genre || "") || HARYANVI_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "haryanvi"),
   },
   {
     slug: "haryanvi-trending",
     title: "Haryanvi Trending",
     subtitle: "Most played Haryanvi charts heating up across North India.",
     categoryTag: "Haryanvi Charts",
-    matcher: (s) => isNotDevotional(s) && (/haryanvi/i.test(s.language || "") || /haryanvi/i.test(s.genre || "") || HARYANVI_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "haryanvi"),
   },
   {
     slug: "bhojpuri-hits",
     title: "Bhojpuri Hits",
     subtitle: "Energetic Bhojpuri rhythms and festival favourites.",
     categoryTag: "Bhojpuri",
-    matcher: (s) => isNotDevotional(s) && (/bhojpuri/i.test(s.language || "") || /bhojpuri/i.test(s.genre || "") || BHOJPURI_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "bhojpuri"),
   },
   {
     slug: "english-hits",
@@ -268,19 +322,14 @@ export const HOME_COLLECTIONS: HomeCollectionDef[] = [
     subtitle: "Global pop icons, alt anthems, and international studio hits.",
     categoryTag: "English",
     accentStyle: "hollywood",
-    matcher: (s) => {
-      if (!isNotDevotional(s)) return false;
-      if (/hindi|punjabi|haryanvi|bhojpuri|sanskrit|braj|awadhi/i.test(s.language || "")) return false;
-      if (s.provider === "jamendo" && !/hollywood|english pop|western pop/i.test(s.genre || "")) return false;
-      return s.language === "English" || /hollywood|english pop|western pop|english rock/i.test(s.genre || "") || ENGLISH_ARTIST_REGEX.test(haystack(s));
-    },
+    matcher: (s) => songMatchesMood(s, "english"),
   },
   {
     slug: "indie-india",
     title: "Indie India",
     subtitle: "Acoustic storytellers and independent Indian singer-songwriters.",
     categoryTag: "Indie",
-    matcher: (s) => isNotDevotional(s) && (/indie/i.test(s.genre || "") || INDIE_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "indie"),
   },
   {
     slug: "party-anthems",
@@ -288,7 +337,7 @@ export const HOME_COLLECTIONS: HomeCollectionDef[] = [
     subtitle: "Dancefloor starters spanning Bollywood, Punjabi, and EDM.",
     categoryTag: "Party",
     accentStyle: "party",
-    matcher: (s) => isNotDevotional(s) && (/party|dance|edm/i.test(s.genre || "") || PARTY_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "party"),
   },
   {
     slug: "dance-hits",
@@ -296,7 +345,7 @@ export const HOME_COLLECTIONS: HomeCollectionDef[] = [
     subtitle: "Upbeat Bollywood chartbusters, bhangra beats, and club-ready grooves.",
     categoryTag: "Dance",
     accentStyle: "party",
-    matcher: (s) => isNotDevotional(s) && (/dance|party|edm/i.test(s.genre || "") || DANCE_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "dance"),
   },
   {
     slug: "workout-music",
@@ -305,7 +354,7 @@ export const HOME_COLLECTIONS: HomeCollectionDef[] = [
     categoryTag: "Workout",
     preferredCover: "/src/assets/images/playlist_workout_1797613401624.webp",
     accentStyle: "image",
-    matcher: (s) => isNotDevotional(s) && (/workout|edm|hip-hop|fitness/i.test(s.genre || "") || WORKOUT_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "workout"),
   },
   {
     slug: "chill-music",
@@ -314,20 +363,14 @@ export const HOME_COLLECTIONS: HomeCollectionDef[] = [
     categoryTag: "Chill & LoFi",
     preferredCover: "/src/assets/images/playlist_lofi_1797613401724.webp",
     accentStyle: "image",
-    matcher: (s) => {
-      if (s.bhaktiCategory || /devotional|bhakti|bhajan/i.test(s.genre || "")) return false;
-      return /lofi|lo-fi|chill|ambient|acoustic|instrumental|indie/i.test(s.genre || "") || CHILL_LOFI_REGEX.test(haystack(s));
-    },
+    matcher: (s) => songMatchesMood(s, "chill"),
   },
   {
     slug: "retro-classics",
     title: "Retro Classics",
     subtitle: "Timeless melodies from the 70s, 80s, and early 90s.",
     categoryTag: "Retro",
-    matcher: (s) => {
-      const y = parseYear(s);
-      return isNotDevotional(s) && (/retro/i.test(s.genre || "") || (y > 0 && y < 1995) || /\b(kishore kumar|lata mangeshkar|mohammed rafi|asha bhosle|mukesh|rd burman|sd burman)\b/i.test(haystack(s)));
-    },
+    matcher: (s) => songMatchesMood(s, "retro"),
   },
   {
     slug: "devotional",
@@ -336,7 +379,7 @@ export const HOME_COLLECTIONS: HomeCollectionDef[] = [
     categoryTag: "Devotional",
     preferredCover: "/src/assets/images/bhakti_krishna_flute_1797876281904.webp",
     accentStyle: "image",
-    matcher: (s) => /devotional|bhakti|bhajan/i.test(s.genre || "") || Boolean(s.bhaktiCategory) || DEVOTIONAL_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "devotional"),
   },
   {
     slug: "bhajan-collection",
@@ -345,7 +388,7 @@ export const HOME_COLLECTIONS: HomeCollectionDef[] = [
     categoryTag: "Bhajans",
     preferredCover: "/src/assets/images/playlist_bhajan_1797613402542.webp",
     accentStyle: "image",
-    matcher: (s) => /devotional|bhakti|bhajan/i.test(s.genre || "") || Boolean(s.bhaktiCategory) || DEVOTIONAL_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "bhajan"),
   },
 ];
 
@@ -358,7 +401,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "wide",
     targetType: "category",
     targetSlug: "party",
-    matcher: (s) => /party|dance/i.test(s.genre || "") || PARTY_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "party"),
   },
   {
     id: "chill",
@@ -368,7 +411,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "chill",
-    matcher: (s) => /lofi|chill|indie/i.test(s.genre || "") || CHILL_LOFI_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "chill"),
   },
   {
     id: "romantic",
@@ -378,7 +421,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "tall",
     targetType: "category",
     targetSlug: "romantic",
-    matcher: (s) => /romantic/i.test(s.genre || "") || ROMANTIC_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "romantic"),
   },
   {
     id: "sad",
@@ -388,7 +431,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "sad",
-    matcher: (s) => /sad/i.test(s.genre || "") || SAD_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "sad"),
   },
   {
     id: "devotional",
@@ -398,7 +441,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "wide",
     targetType: "category",
     targetSlug: "devotional",
-    matcher: (s) => /devotional|bhakti/i.test(s.genre || "") || DEVOTIONAL_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "devotional"),
   },
   {
     id: "workout",
@@ -408,7 +451,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "workout",
-    matcher: (s) => /workout|edm|hip-hop/i.test(s.genre || "") || WORKOUT_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "workout"),
   },
   {
     id: "happy",
@@ -418,7 +461,17 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "happy",
-    matcher: (s) => /\b(happy|joy|love|kesariya|nashe si|badtameez|gallan|nachde|mast)\b/i.test(haystack(s)) || /party|romantic/i.test(s.genre || ""),
+    matcher: (s) => songMatchesMood(s, "happy"),
+  },
+  {
+    id: "travel",
+    label: "TRAVEL",
+    subtitle: "Open-road journeys & highway vibes",
+    theme: "crimson",
+    size: "wide",
+    targetType: "category",
+    targetSlug: "travel",
+    matcher: (s) => songMatchesMood(s, "travel"),
   },
   {
     id: "heartbreak",
@@ -428,7 +481,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "tall",
     targetType: "category",
     targetSlug: "heartbreak",
-    matcher: (s) => /sad/i.test(s.genre || "") || SAD_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "heartbreak"),
   },
   {
     id: "motivation",
@@ -438,7 +491,17 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "wide",
     targetType: "category",
     targetSlug: "motivation",
-    matcher: (s) => WORKOUT_REGEX.test(haystack(s)) || /\b(aashayein|lakshya|zinda|chak de|apna time|kar har)\b/i.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "motivation"),
+  },
+  {
+    id: "relax",
+    label: "RELAX",
+    subtitle: "Calm soothing melodies to unwind",
+    theme: "black",
+    size: "narrow",
+    targetType: "category",
+    targetSlug: "relax",
+    matcher: (s) => songMatchesMood(s, "relax"),
   },
   {
     id: "focus",
@@ -448,7 +511,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "focus",
-    matcher: (s) => /lofi|instrumental|classical/i.test(s.genre || "") || CHILL_LOFI_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "focus"),
   },
   {
     id: "dance",
@@ -458,17 +521,17 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "dance",
-    matcher: (s) => /dance|party/i.test(s.genre || "") || PARTY_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "dance"),
   },
   {
-    id: "retro",
-    label: "RETRO",
-    subtitle: "70s, 80s & 90s golden gems",
+    id: "english",
+    label: "ENGLISH",
+    subtitle: "Global pop & international hits",
     theme: "white",
     size: "narrow",
-    targetType: "category",
+    targetType: "playlist",
     targetSlug: "english-hits",
-    matcher: (s) => !/hindi|punjabi|haryanvi|bhojpuri|devotional/i.test(s.language || "") && (s.language === "English" || /hollywood|english/i.test(s.genre || "") || ENGLISH_ARTIST_REGEX.test(haystack(s))),
+    matcher: (s) => songMatchesMood(s, "english"),
   },
   {
     id: "retro",
@@ -478,10 +541,17 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "retro",
-    matcher: (s) => {
-      const y = parseYear(s);
-      return isNotDevotional(s) && (/retro|90s/i.test(s.genre || "") || (y > 0 && y < 2000));
-    },
+    matcher: (s) => songMatchesMood(s, "retro"),
+  },
+  {
+    id: "trending",
+    label: "TRENDING",
+    subtitle: "Fresh verified releases rising now",
+    theme: "crimson",
+    size: "wide",
+    targetType: "category",
+    targetSlug: "trending",
+    matcher: (s) => songMatchesMood(s, "trending"),
   },
   {
     id: "classical",
@@ -491,7 +561,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "wide",
     targetType: "category",
     targetSlug: "classical",
-    matcher: (s) => /classical|instrumental/i.test(s.genre || "") || /\b(raga|classical|sitar|flute|tabla|bansuri|zakir|hari prasad|shivkumar)\b/i.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "classical"),
   },
   {
     id: "indie",
@@ -501,7 +571,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "indie",
-    matcher: (s) => /indie/i.test(s.genre || "") || INDIE_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "indie"),
   },
   {
     id: "bollywood",
@@ -511,7 +581,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "tall",
     targetType: "category",
     targetSlug: "bollywood",
-    matcher: (s) => (/bollywood/i.test(s.genre || "") || s.language === "Hindi") && isNotDevotional(s),
+    matcher: (s) => songMatchesMood(s, "bollywood"),
   },
   {
     id: "punjabi",
@@ -521,7 +591,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "punjabi",
-    matcher: (s) => /punjabi/i.test(s.language || "") || /punjabi/i.test(s.genre || "") || PUNJABI_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "punjabi"),
   },
   {
     id: "haryanvi",
@@ -531,7 +601,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "haryanvi",
-    matcher: (s) => /haryanvi/i.test(s.language || "") || /haryanvi/i.test(s.genre || "") || HARYANVI_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "haryanvi"),
   },
   {
     id: "bhajan",
@@ -541,7 +611,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "wide",
     targetType: "playlist",
     targetSlug: "bhajan-collection",
-    matcher: (s) => /bhajan|devotional|bhakti/i.test(s.genre || "") || DEVOTIONAL_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "bhajan"),
   },
   {
     id: "sufi",
@@ -551,7 +621,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "sufi",
-    matcher: (s) => /sufi/i.test(s.genre || "") || SUFI_REGEX.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "sufi"),
   },
   {
     id: "lofi",
@@ -561,7 +631,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "lofi",
-    matcher: (s) => /lofi|lo-fi/i.test(s.genre || "") || /\b(lofi|lo-fi|chillhop|slowed|reverb)\b/i.test(haystack(s)),
+    matcher: (s) => songMatchesMood(s, "lofi"),
   },
   {
     id: "energetic",
@@ -571,7 +641,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "narrow",
     targetType: "category",
     targetSlug: "energetic",
-    matcher: (s) => PARTY_REGEX.test(haystack(s)) || WORKOUT_REGEX.test(haystack(s)) || /punjabi|dance|party/i.test(s.genre || ""),
+    matcher: (s) => songMatchesMood(s, "energetic"),
   },
   {
     id: "peaceful",
@@ -581,7 +651,7 @@ export const HOME_MOODS_AND_GENRES: HomeMoodDef[] = [
     size: "wide",
     targetType: "category",
     targetSlug: "peaceful",
-    matcher: (s) => CHILL_LOFI_REGEX.test(haystack(s)) || DEVOTIONAL_REGEX.test(haystack(s)) || /classical|instrumental/i.test(s.genre || ""),
+    matcher: (s) => songMatchesMood(s, "peaceful"),
   },
 ];
 
@@ -669,10 +739,14 @@ export function queryHomePlaylistBySlug(
   const pool = getCombinedCatalogPool();
   let matched = pool.filter(def.matcher);
 
-  // Give haryanvi-trending & 2000s-bollywood & dance-hits clean natural ordering
+  // Rank verified full-length playback FIRST, then mood relevance score, then release recency
   matched = [...matched].sort((a, b) => {
     const playDiff = Number(Boolean(b.fullPlaybackAvailable)) - Number(Boolean(a.fullPlaybackAvailable));
     if (playDiff !== 0) return playDiff;
+    const moodKey = (def.categoryTag.toLowerCase().split(/\s+/)[0] || "") as MoodId;
+    const scoreA = classifyTrackMood(a).moodScores[moodKey] || 0;
+    const scoreB = classifyTrackMood(b).moodScores[moodKey] || 0;
+    if (scoreB !== scoreA) return scoreB - scoreA;
     if (normalized === "haryanvi-trending" || normalized === "dance-hits" || normalized === "party-anthems") {
       return (b.releaseDate || "").localeCompare(a.releaseDate || "");
     }
@@ -693,12 +767,12 @@ export function queryHomePlaylistBySlug(
       page: 1,
       limit: total,
       hasMore: false,
-      songs: matched,
+      songs: matched.map(enrichSongWithMoodMetadata),
     };
   }
 
   const offset = (page - 1) * limit;
-  const paged = matched.slice(offset, offset + limit);
+  const paged = matched.slice(offset, offset + limit).map(enrichSongWithMoodMetadata);
 
   return {
     id: normalized,
@@ -751,7 +825,8 @@ export function queryHomeMoodCategory(
   category: string,
   page = 1,
   limit = 24,
-  sort: "popular" | "newest" | "oldest" | "title" | "duration" = "popular"
+  sort: "popular" | "newest" | "oldest" | "title" | "duration" = "popular",
+  options?: { fullOnly?: boolean }
 ): { label: string; songs: SongDTO[]; total: number; hasMore: boolean } | null {
   const normalized = category.trim().toLowerCase();
   const def =
@@ -761,21 +836,42 @@ export function queryHomeMoodCategory(
 
   const pool = getCombinedCatalogPool();
   let matched = pool.filter(def.matcher);
+  if (options?.fullOnly) {
+    matched = matched.filter((s) => Boolean(s.fullPlaybackAvailable && s.playbackType === "full"));
+  }
 
+  const moodId = def.id as MoodId;
   if (sort === "newest") {
-    matched = [...matched].sort((a, b) => parseYear(b) - parseYear(a));
+    matched = [...matched].sort((a, b) => {
+      const playDiff = Number(Boolean(b.fullPlaybackAvailable)) - Number(Boolean(a.fullPlaybackAvailable));
+      return playDiff !== 0 ? playDiff : parseYear(b) - parseYear(a);
+    });
   } else if (sort === "oldest") {
-    matched = [...matched].sort((a, b) => (parseYear(a) || 9999) - (parseYear(b) || 9999));
+    matched = [...matched].sort((a, b) => {
+      const playDiff = Number(Boolean(b.fullPlaybackAvailable)) - Number(Boolean(a.fullPlaybackAvailable));
+      return playDiff !== 0 ? playDiff : (parseYear(a) || 9999) - (parseYear(b) || 9999);
+    });
   } else if (sort === "title") {
     matched = [...matched].sort((a, b) => a.title.localeCompare(b.title));
   } else if (sort === "duration") {
     matched = [...matched].sort((a, b) => (b.duration || 0) - (a.duration || 0));
+  } else {
+    // Default "popular": prioritize verified full-length playback, then mood confidence score
+    matched = [...matched].sort((a, b) => {
+      const playDiff = Number(Boolean(b.fullPlaybackAvailable)) - Number(Boolean(a.fullPlaybackAvailable));
+      if (playDiff !== 0) return playDiff;
+      const ca = classifyTrackMood(a);
+      const cb = classifyTrackMood(b);
+      const scoreDiff = (cb.moodScores[moodId] || 0) - (ca.moodScores[moodId] || 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      return cb.moodConfidence - ca.moodConfidence;
+    });
   }
 
   if (matched.length === 0) return null;
 
   const start = (Math.max(1, page) - 1) * limit;
-  const paged = matched.slice(start, start + limit);
+  const paged = matched.slice(start, start + limit).map(enrichSongWithMoodMetadata);
   return {
     label: def.label.charAt(0) + def.label.slice(1).toLowerCase(),
     songs: paged,

@@ -25,6 +25,7 @@ interface YTPlayerInstance {
   stopVideo: () => void;
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
   setVolume: (volume0to100: number) => void;
+  getVolume?: () => number;
   mute: () => void;
   unMute: () => void;
   getCurrentTime: () => number;
@@ -150,6 +151,7 @@ export class YouTubePlayerAdapter {
   private desiredMuted = false;
   private pendingSeekTarget: number | null = null;
   private pendingSeekAt = 0;
+  private sessionGen = 0;
 
   attach(container: HTMLElement, callbacks: YouTubePlayerCallbacks): void {
     this.container = container;
@@ -292,6 +294,20 @@ export class YouTubePlayerAdapter {
                 if (state === YT.PlayerState.PLAYING) {
                   slot.prewarming = false;
                   cb.onBuffering(false);
+                  if (slot.startSec > 2) {
+                    const actualPos = ev.target.getCurrentTime?.() ?? 0;
+                    if (Number.isFinite(actualPos) && actualPos < slot.startSec - 2) {
+                      this.pendingSeekTarget = slot.startSec;
+                      this.pendingSeekAt = performance.now();
+                      ev.target.seekTo(slot.startSec, true);
+                      cb.onTimeUpdate(slot.startSec);
+                      slot.startSec = 0;
+                      cb.onPlay();
+                      this.startPolling();
+                      return;
+                    }
+                    slot.startSec = 0;
+                  }
                   cb.onTimeUpdate(this.readAuthoritativeTime(ev.target));
                   cb.onPlay();
                   const dur = ev.target.getDuration();
@@ -394,8 +410,14 @@ export class YouTubePlayerAdapter {
       return;
     }
 
+    const gen = this.sessionGen;
     try {
       const player = await this.ensureDeck(sIdx);
+      if (gen !== this.sessionGen) {
+        standby.prewarming = false;
+        standby.prewarmedReady = false;
+        return;
+      }
       standby.videoId = cleanId;
       standby.startSec = safeStart;
       standby.prewarming = true;
@@ -433,35 +455,58 @@ export class YouTubePlayerAdapter {
       nextDeck.prewarming = false;
       nextDeck.prewarmedReady = false;
 
-      if (Math.abs(nextDeck.startSec - startSeconds) > 2) {
+      const actualNextPos = nextDeck.player.getCurrentTime?.() ?? nextDeck.startSec;
+      if (
+        Math.abs(nextDeck.startSec - startSeconds) > 1.5 ||
+        Math.abs(actualNextPos - startSeconds) > 1.8
+      ) {
         nextDeck.startSec = startSeconds;
+        this.pendingSeekTarget = startSeconds;
+        this.pendingSeekAt = performance.now();
         nextDeck.player.seekTo(startSeconds, true);
+      } else {
+        nextDeck.startSec = 0;
       }
       this.applyAudioSettings(nextDeck.player);
       nextDeck.player.playVideo();
       this.startPolling();
 
-      // Micro-tail pause previous deck so Deck B is audible with 0ms dead air
+      // Fade out previous deck strictly from its CURRENT volume (never spike up after crossfade)
       if (oldDeck.player) {
         const prevPlayer = oldDeck.player;
         oldDeck.videoId = null;
         oldDeck.prewarmedReady = false;
         oldDeck.prewarming = false;
-        let step = 0;
-        const startVol = Math.round(Math.max(0, Math.min(1, this.desiredVolume)) * 100);
-        this.handoffFadeTimer = window.setInterval(() => {
-          step += 1;
+        let currentPrevVol = 0;
+        try {
+          currentPrevVol = prevPlayer.getVolume?.() ?? 0;
+        } catch {
+          currentPrevVol = 0;
+        }
+        if (currentPrevVol <= 8) {
           try {
-            if (step < 3) {
-              prevPlayer.setVolume(Math.max(0, Math.round(startVol * (1 - step / 3))));
-            } else {
-              prevPlayer.pauseVideo();
+            prevPlayer.setVolume(0);
+            prevPlayer.pauseVideo();
+          } catch {
+            // ignore
+          }
+        } else {
+          let step = 0;
+          this.handoffFadeTimer = window.setInterval(() => {
+            step += 1;
+            try {
+              if (step < 3) {
+                prevPlayer.setVolume(Math.max(0, Math.round(currentPrevVol * (1 - step / 3))));
+              } else {
+                prevPlayer.setVolume(0);
+                prevPlayer.pauseVideo();
+                this.clearHandoffFade();
+              }
+            } catch {
               this.clearHandoffFade();
             }
-          } catch {
-            this.clearHandoffFade();
-          }
-        }, 50);
+          }, 45);
+        }
       }
       return;
     }
@@ -475,13 +520,24 @@ export class YouTubePlayerAdapter {
       }
     }
 
+    const gen = this.sessionGen;
     this.activeDeckIdx = nextIdx;
     const player = await this.ensureDeck(nextIdx);
+    if (gen !== this.sessionGen) {
+      return;
+    }
     const slot = this.decks[nextIdx];
     slot.videoId = cleanId;
     slot.startSec = startSeconds;
     slot.prewarming = false;
     slot.prewarmedReady = false;
+
+    if (startSeconds > 0.5) {
+      this.pendingSeekTarget = startSeconds;
+      this.pendingSeekAt = performance.now();
+    } else {
+      this.pendingSeekTarget = null;
+    }
 
     this.applyAudioSettings(player);
     player.loadVideoById({ videoId: cleanId, startSeconds });
@@ -510,13 +566,28 @@ export class YouTubePlayerAdapter {
   }
 
   stop(): void {
+    this.sessionGen += 1;
     this.stopPolling();
     this.clearHandoffFade();
+    this.pendingSeekTarget = null;
+    this.pendingSeekAt = 0;
     for (const slot of this.decks) {
+      slot.videoId = null;
+      slot.startSec = 0;
       slot.prewarming = false;
       slot.prewarmedReady = false;
       try {
-        slot.player?.stopVideo();
+        slot.player?.setVolume?.(0);
+      } catch {
+        // ignore if not ready
+      }
+      try {
+        slot.player?.pauseVideo?.();
+      } catch {
+        // ignore if not ready
+      }
+      try {
+        slot.player?.stopVideo?.();
       } catch {
         // ignore if not ready
       }

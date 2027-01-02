@@ -41,6 +41,7 @@ export interface SongSectionDTO {
     | "antara"
     | "pre_chorus"
     | "chorus"
+    | "hook"
     | "drop"
     | "rap"
     | "instrumental"
@@ -52,9 +53,31 @@ export interface SongSectionDTO {
   endSec: number;
   energyScore: number;
   vocalDensity: number;
+  vocalPresence?: number;
+  percussionScore?: number;
   verified: boolean;
   confidence: "verified_lyrics" | "verified_audio" | "estimated_unverified";
+  confidenceScore?: number;
   lyricPreview?: string;
+}
+
+export interface DjTransitionPlanDTO {
+  fromTrackId?: string;
+  toTrackId: string;
+  fromTitle?: string;
+  toTitle: string;
+  fromSectionLabel?: string;
+  toSectionLabel: string;
+  exitPointSec: number;
+  entryPointSec: number;
+  crossfadeDurationSec: number;
+  transitionStyle: string;
+  fadeCurve: "equal_power" | "s_curve" | "linear_dip";
+  bpmDelta: number | null;
+  harmonicScore: number | null;
+  vocalClashRisk: number;
+  instrumentalOverlap: boolean;
+  explanation: string;
 }
 
 export type ReleaseType = "album" | "single" | "ep" | "compilation" | "recreation" | "remaster";
@@ -172,12 +195,18 @@ export interface SongDTO {
   bpm?: number;
   estimatedTempoBpm?: number;
   bpmSource?: "verified_audio" | "metadata" | "estimated" | "unknown";
+  bpmConfidence?: number;
+  tempoStability?: "steady" | "variable" | "rubato";
   musicalKey?: string;
   camelotKey?: string;
   energyScore?: number;
   danceabilityScore?: number;
+  dynamicRangeScore?: number;
+  percussionProfile?: "tabla_dhol" | "electronic_kick" | "acoustic_light" | "ambient" | "mixed";
+  isLiveRecording?: boolean;
   styleCluster?: string;
   transitionNote?: string;
+  aiReason?: string;
   djPhase?: string;
   energyLabel?: "Calm" | "Groove" | "High Energy";
   compatibilityScore?: number;
@@ -188,14 +217,36 @@ export interface SongDTO {
   activeSectionLabel?: string;
   activeSectionType?: SongSectionDTO["type"];
   activeSectionConfidence?: "verified_lyrics" | "verified_audio" | "estimated_unverified";
+  activeSectionConfidenceScore?: number;
+  overallConfidenceScore?: number;
+  analysisStatus?: "pending" | "analyzing" | "ready" | "fallback" | "failed";
+  analysisProvenance?: "verified_audio" | "verified_lyrics" | "metadata_estimated" | "manual_override";
+  waveformPeaks?: number[];
+  vocalActivityCurve?: number[];
+  beatGridSec?: number[];
+  phraseBoundariesSec?: number[];
   transitionType?:
     | "crossfade"
     | "beat_aligned"
     | "phrase_aligned"
     | "outro_to_intro"
     | "hook_to_hook"
-    | "energy_matched";
+    | "energy_matched"
+    | "smooth"
+    | "energetic"
+    | "dramatic";
   transitionDurationSec?: number;
+  transitionPlan?: DjTransitionPlanDTO;
+  avoidSegments?: Array<{
+    id: string;
+    startSec: number;
+    endSec: number;
+    sectionType: SongSectionDTO["type"];
+    label: string;
+    reason: string;
+    energyScore: number;
+    vocalPresence: number;
+  }>;
   sections?: SongSectionDTO[];
   verifiedStructure?: boolean;
   agentMessage?: string;
@@ -204,6 +255,12 @@ export interface SongDTO {
   bhaktiCategories?: string[];
   isLiveKirtan?: boolean;
   mood?: string;
+  primaryMood?: string;
+  moodTags?: string[];
+  moodConfidence?: number;
+  classificationSignals?: string[];
+  previewAvailable?: boolean;
+  metadataVerificationStatus?: VerificationStatus;
   festivalTags?: string[];
   lyrics?: string;
   syncedLyrics?: Array<{ timeSec: number; text: string }>;

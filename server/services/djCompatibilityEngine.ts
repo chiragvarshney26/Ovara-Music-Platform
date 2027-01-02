@@ -1,37 +1,50 @@
 import type { SongDTO } from "../providers/types.ts";
+import { computeDjTrackDecision } from "./dj/DJDecisionEngine.ts";
+import { hydrateStoredRecordToDjAnalysis } from "./dj/DJAnalysisCache.ts";
 import type {
-  SongSectionRecord,
-  StoredSongAnalysisRecord,
+  AvoidTuneSegment,
+  DJTrackAnalysis,
+  ManualRangeOverride,
+  SongSectionType,
   StyleClusterId,
-} from "./songStructureAnalyzer.ts";
+  TransitionIntensity,
+  TransitionPlan,
+  TransitionStyle,
+} from "./dj/types.ts";
+import type { SongSectionRecord, StoredSongAnalysisRecord } from "./songStructureAnalyzer.ts";
 import { inferProfile, shareSimilarityCluster, type TrackContextProfile } from "./recommendationEngine.ts";
 
 export type TransitionPreset = "short" | "normal" | "extended";
 
-export type TransitionType =
-  | "crossfade"
-  | "beat_aligned"
-  | "phrase_aligned"
-  | "outro_to_intro"
-  | "hook_to_hook"
-  | "energy_matched";
+export type TransitionType = TransitionStyle;
 
 export interface DjSectionWindow {
   selectedStartSec: number;
   selectedEndSec: number;
   recommendedDurationSec: number;
   activeSectionLabel: string;
-  activeSectionType: SongSectionRecord["type"];
+  activeSectionType: SongSectionType;
   activeSectionConfidence: StoredSongAnalysisRecord["confidence"];
+  activeSectionConfidenceScore: number;
   transitionType: TransitionType;
   transitionDurationSec: number;
   transitionNote: string;
+  aiReason: string;
+  isManualOverride: boolean;
+  avoidSegments?: AvoidTuneSegment[];
+  transitionPlan?: TransitionPlan;
 }
 
 export function getTransitionSeconds(preset?: TransitionPreset | string): number {
   if (preset === "short") return 3;
-  if (preset === "extended") return 5;
-  return 4; // Smooth 3–5s DJ ending fade window
+  if (preset === "extended") return 6;
+  return 4.5; // Balanced adaptive baseline
+}
+
+export function presetToTransitionIntensity(preset?: TransitionPreset | string): TransitionIntensity {
+  if (preset === "short") return "energetic";
+  if (preset === "extended") return "smooth";
+  return "balanced";
 }
 
 /**
@@ -200,10 +213,10 @@ const STYLE_TRANSITION_MATRIX: Record<StyleClusterId, Partial<Record<StyleCluste
 export interface TransitionScoreInput {
   prevSong: Partial<SongDTO> | null;
   prevProfile: TrackContextProfile | null;
-  prevAnalysis: StoredSongAnalysisRecord | null;
+  prevAnalysis: DJTrackAnalysis | StoredSongAnalysisRecord | null;
   candSong: SongDTO;
   candProfile: TrackContextProfile;
-  candAnalysis: StoredSongAnalysisRecord;
+  candAnalysis: DJTrackAnalysis | StoredSongAnalysisRecord;
   modeNorm: string;
   phaseLabel: string;
   targetEnergy: "high" | "medium" | "calm" | "unknown";
@@ -238,7 +251,6 @@ export function scoreMusicalCompatibility(input: TransitionScoreInput): {
   if (prevAnalysis) {
     const prevCluster = prevAnalysis.styleCluster as StyleClusterId;
     styleCompatibility = STYLE_TRANSITION_MATRIX[prevCluster]?.[candCluster] ?? 0;
-    // Allow graceful ramp down ONLY if phase explicitly calls for closing/after-party/cooldown
     if (isIntentionalStepDown && styleCompatibility < -0.5 && candCluster !== "devotional_bhakti") {
       styleCompatibility = Math.max(-0.2, styleCompatibility * 0.25);
     }
@@ -271,7 +283,6 @@ export function scoreMusicalCompatibility(input: TransitionScoreInput): {
   if (prevAnalysis && !isIntentionalStepDown) {
     const stepDiff = candAnalysis.energyScore - prevAnalysis.energyScore;
     if (stepDiff < -28) {
-      // Sudden unwanted energy drop in the middle of a rising/peak session
       energyCompatibility -= 0.55;
     } else if (Math.abs(stepDiff) <= 14) {
       energyCompatibility += 0.18;
@@ -301,7 +312,6 @@ export function scoreMusicalCompatibility(input: TransitionScoreInput): {
     ) {
       contextBonus += 0.2;
     }
-    // Avoid immediate duplicate singer repetition unless mode is tight
     if (
       prevProfile.primarySinger !== "unknown" &&
       prevProfile.primarySinger === candProfile.primarySinger
@@ -310,7 +320,7 @@ export function scoreMusicalCompatibility(input: TransitionScoreInput): {
     }
   }
 
-  // 5. Verified Camelot harmonic key bonus (only when both tracks have verified keys)
+  // 5. Verified Camelot harmonic key bonus
   const keyCompatibility = computeCamelotCompatibility(
     prevAnalysis?.camelotKey,
     candAnalysis.camelotKey
@@ -323,7 +333,6 @@ export function scoreMusicalCompatibility(input: TransitionScoreInput): {
       ? 0.08
       : 0;
 
-  // Avoid extremely short clips (<75s)
   const durationAdj = candSong.duration >= 110 && candSong.duration <= 460 ? 0.06 : -0.15;
 
   const total =
@@ -339,20 +348,25 @@ export function scoreMusicalCompatibility(input: TransitionScoreInput): {
 }
 
 /**
- * Pick the exact start timestamp, end timestamp, section label, and transition type
- * for a queued track based on mode, phase, verified sections, and autoMix toggle.
+ * Pick the exact start timestamp, end timestamp, section label, and transition plan
+ * using the upgraded DJDecisionEngine.
  */
 export function selectOptimalSectionWindow(params: {
   song: SongDTO;
-  analysis: StoredSongAnalysisRecord;
+  analysis: StoredSongAnalysisRecord | DJTrackAnalysis;
   prevSong?: SongDTO | null;
-  prevAnalysis?: StoredSongAnalysisRecord | null;
+  prevAnalysis?: StoredSongAnalysisRecord | DJTrackAnalysis | null;
   mode: string;
   phaseLabel: string;
   trackIndex: number;
   totalTracks: number;
   transitionPreset?: TransitionPreset;
+  transitionIntensity?: TransitionIntensity;
+  manualCrossfadeSec?: number | null;
   playBestSection?: boolean;
+  avoidTuneEnabled?: boolean;
+  avoidStartingEnabled?: boolean;
+  manualOverride?: ManualRangeOverride | null;
 }): DjSectionWindow {
   const {
     song,
@@ -362,197 +376,81 @@ export function selectOptimalSectionWindow(params: {
     mode,
     phaseLabel,
     trackIndex,
-    totalTracks,
     transitionPreset = "normal",
+    transitionIntensity,
+    manualCrossfadeSec,
     playBestSection = true,
+    avoidTuneEnabled,
+    avoidStartingEnabled,
+    manualOverride,
   } = params;
 
-  const dur = Math.max(45, Math.round(song.duration || analysis.durationSec || 210));
-  const transitionDurationSec = getTransitionSeconds(transitionPreset);
-  const sections = analysis.sections || [];
-  const modeLower = mode.toLowerCase();
-  const phaseLower = phaseLabel.toLowerCase();
-  const style = analysis.styleCluster as StyleClusterId;
+  const fullAnalysis: DJTrackAnalysis =
+    "analysisVersion" in analysis
+      ? analysis
+      : hydrateStoredRecordToDjAnalysis(analysis);
 
-  const isPeakDancePhase =
-    modeLower.includes("party") ||
-    modeLower.includes("workout") ||
-    phaseLower.includes("banger") ||
-    phaseLower.includes("peak") ||
-    phaseLower.includes("build") ||
-    phaseLower.includes("high");
+  const prevFullAnalysis: DJTrackAnalysis | null = prevAnalysis
+    ? "analysisVersion" in prevAnalysis
+      ? prevAnalysis
+      : hydrateStoredRecordToDjAnalysis(prevAnalysis)
+    : null;
 
-  const isOpeningOrClosing =
-    trackIndex === 0 && (phaseLower.includes("initial") || phaseLower.includes("warm")) ||
-    phaseLower.includes("after") ||
-    phaseLower.includes("closing") ||
-    phaseLower.includes("cool");
-
-  // Pick priority section order by style & DJ phase
-  let priorityTypes: SongSectionRecord["type"][];
-  if (!playBestSection) {
-    priorityTypes = ["intro", "mukhda", "verse", "chorus"];
-  } else if (style === "rap_hiphop") {
-    priorityTypes = ["rap", "drop", "chorus", "antara", "pre_chorus", "mukhda", "unverified_segment"];
-  } else if (isPeakDancePhase || style === "bollywood_dance" || style === "punjabi_party") {
-    priorityTypes = ["drop", "chorus", "rap", "pre_chorus", "antara", "mukhda", "unverified_segment"];
-  } else if (
-    style === "romantic_melody" ||
-    style === "nineties_romantic" ||
-    style === "retro_classic" ||
-    style === "emotional_sad" ||
-    style === "sufi_indie_chill"
-  ) {
-    priorityTypes = ["antara", "chorus", "pre_chorus", "mukhda", "unverified_segment"];
-  } else if (isOpeningOrClosing) {
-    priorityTypes = ["antara", "chorus", "mukhda", "intro", "verse", "unverified_segment"];
-  } else {
-    priorityTypes = ["chorus", "antara", "drop", "pre_chorus", "mukhda", "unverified_segment"];
-  }
-
-  let chosenSection: SongSectionRecord | undefined;
-  if (playBestSection) {
-    // Pass 1: strongly prefer verified mid-track Antara / Hook / Drop / Rap (avoid blind 0:00 start)
-    for (const t of priorityTypes) {
-      if (t === "unverified_segment" || t === "intro" || t === "outro") continue;
-      const midMatch = sections.find(
-        (s) =>
-          s.type === t &&
-          s.confidence !== "estimated_unverified" &&
-          s.startSec >= 10 &&
-          s.endSec - s.startSec >= 12
-      );
-      if (midMatch) {
-        chosenSection = midMatch;
-        break;
-      }
-    }
-  }
-  if (!chosenSection) {
-    for (const t of priorityTypes) {
-      const found = sections.find((s) => s.type === t && (s.endSec - s.startSec >= 12 || s.type === "intro"));
-      if (found) {
-        chosenSection = found;
-        break;
-      }
-    }
-  }
-  if (!chosenSection) {
-    chosenSection = sections[0];
-  }
-
-  let selectedStartSec = 0;
-  let selectedEndSec = dur;
-
-  if (playBestSection && chosenSection) {
-    if (chosenSection.confidence === "estimated_unverified") {
-      // Safe full-track playback fallback when reliable sections cannot be detected
-      selectedStartSec = 0;
-      selectedEndSec = dur;
-    } else {
-      // Verified section boundaries aligned strictly to lyric phrase boundaries!
-      selectedStartSec = Math.max(0, chosenSection.startSec);
-      const minWindow = isPeakDancePhase ? 48 : 65;
-      const maxWindow = isPeakDancePhase ? 82 : 115;
-
-      // Walk consecutive verified sections forward until window hits ideal phrase-aligned length
-      const startIdx = Math.max(0, sections.findIndex((s) => s.id === chosenSection!.id));
-      let accEnd = chosenSection.endSec;
-      for (let i = startIdx + 1; i < sections.length; i += 1) {
-        const nextSec = sections[i];
-        const candidateSpan = nextSec.endSec - selectedStartSec;
-        if (accEnd - selectedStartSec < minWindow && candidateSpan <= maxWindow + 20) {
-          accEnd = nextSec.endSec;
-        } else if (
-          (nextSec.type === "chorus" || nextSec.type === "drop") &&
-          candidateSpan <= maxWindow
-        ) {
-          accEnd = nextSec.endSec;
-        } else {
-          break;
+  const prevRange =
+    prevSong && prevFullAnalysis
+      ? {
+          selectedStartSec: prevSong.selectedStartSec ?? 0,
+          selectedEndSec: prevSong.selectedEndSec ?? Math.max(25, prevFullAnalysis.durationSec),
+          recommendedDurationSec:
+            (prevSong.selectedEndSec ?? prevFullAnalysis.durationSec) - (prevSong.selectedStartSec ?? 0),
+          chosenSection: prevFullAnalysis.sections?.[0],
+          activeSectionLabel: prevSong.activeSectionLabel || "Previous Track",
+          activeSectionType: (prevSong.activeSectionType || "mukhda") as SongSectionType,
+          activeSectionConfidence: prevFullAnalysis.confidence,
+          activeSectionConfidenceScore: prevFullAnalysis.overallConfidenceScore,
+          isManualOverride: false,
+          avoidSegments: prevSong.avoidSegments || [],
+          selectionReason: "",
         }
-      }
+      : null;
 
-      selectedEndSec = Math.min(dur - 2, Math.max(selectedStartSec + 32, accEnd));
-      if (selectedEndSec - selectedStartSec > maxWindow + 15) {
-        // Snap cleanly to intermediate section boundary instead of slicing mid-phrase
-        const fitSection = sections
-          .slice(startIdx)
-          .find((s) => s.endSec - selectedStartSec >= minWindow && s.endSec - selectedStartSec <= maxWindow + 12);
-        if (fitSection) {
-          selectedEndSec = fitSection.endSec;
-        }
-      }
-    }
-  }
+  const effectiveAvoidTune =
+    typeof avoidTuneEnabled === "boolean" ? avoidTuneEnabled : playBestSection;
+  const effectiveAvoidStarting =
+    typeof avoidStartingEnabled === "boolean" ? avoidStartingEnabled : playBestSection;
 
-  selectedStartSec = Math.max(0, Math.min(dur - 25, Math.round(selectedStartSec)));
-  selectedEndSec = Math.max(selectedStartSec + 25, Math.min(dur, Math.round(selectedEndSec)));
-  const recommendedDurationSec = Math.max(25, selectedEndSec - selectedStartSec);
-
-  // Pick honest Transition Type based on providers + structures
-  const isDirectStream = (s?: Partial<SongDTO> | null) => s?.playbackSource === "jamendo_stream";
-  const bothDirectStreams = isDirectStream(prevSong) && isDirectStream(song);
-  const prevBpm = prevAnalysis ? prevAnalysis.bpm ?? prevAnalysis.estimatedTempoBpm : null;
-  const currBpm = analysis.bpm ?? analysis.estimatedTempoBpm;
-  const bpmClose = prevBpm && currBpm ? Math.abs(prevBpm - currBpm) <= 8 : false;
-
-  let transitionType: TransitionType = "phrase_aligned";
-  if (trackIndex === 0) {
-    transitionType = selectedStartSec <= 4 ? "outro_to_intro" : "energy_matched";
-  } else if (bothDirectStreams && bpmClose) {
-    transitionType = "beat_aligned";
-  } else if (bothDirectStreams) {
-    transitionType = "crossfade";
-  } else if (
-    (chosenSection?.type === "chorus" || chosenSection?.type === "drop" || chosenSection?.type === "rap") &&
-    selectedStartSec >= 10
-  ) {
-    transitionType = "hook_to_hook";
-  } else if (selectedStartSec <= 5) {
-    transitionType = "outro_to_intro";
-  } else if (chosenSection?.confidence === "verified_lyrics") {
-    transitionType = "phrase_aligned";
-  } else {
-    transitionType = "energy_matched";
-  }
-
-  const transitionReadable: Record<TransitionType, string> = {
-    beat_aligned: `Beat-aligned ${transitionDurationSec}s stream mix`,
-    crossfade: `Dual-deck ${transitionDurationSec}s smooth crossfade`,
-    hook_to_hook: `Hook-to-hook cue (${transitionDurationSec}s handoff at phrase end)`,
-    outro_to_intro: `Outro-to-intro flow (${transitionDurationSec}s fade handoff)`,
-    phrase_aligned: `Phrase-aligned cut protecting vocals (${transitionDurationSec}s fade)`,
-    energy_matched: `Energy-matched section transition (${transitionDurationSec}s fade)`,
-  };
-
-  const label =
-    chosenSection?.confidence === "estimated_unverified"
-      ? "Full Track (Unverified Sections)"
-      : chosenSection
-        ? chosenSection.label
-        : selectedStartSec === 0
-          ? "Opening Section"
-          : "Core Section";
-
-  // Check if previous track profile hints at extra continuity note
-  const prevSigner = prevSong ? inferProfile(prevSong).primarySinger : "";
-  const extraHint =
-    trackIndex === totalTracks - 1
-      ? " · Set finale window"
-      : prevSigner && prevSigner !== "unknown"
-        ? ` · Sequenced after ${prevSong?.singer || prevSong?.artist}`
-        : "";
+  const { decision } = computeDjTrackDecision({
+    song,
+    analysis: fullAnalysis,
+    prevSong: prevSong || null,
+    prevAnalysis: prevFullAnalysis,
+    prevRange,
+    mode,
+    phaseLabel,
+    trackIndex,
+    autoRangeEnabled: effectiveAvoidTune || effectiveAvoidStarting,
+    avoidTuneEnabled: effectiveAvoidTune,
+    avoidStartingEnabled: effectiveAvoidStarting,
+    transitionIntensity: transitionIntensity || presetToTransitionIntensity(transitionPreset),
+    manualCrossfadeSec,
+    manualOverride,
+  });
 
   return {
-    selectedStartSec,
-    selectedEndSec,
-    recommendedDurationSec,
-    activeSectionLabel: label,
-    activeSectionType: chosenSection?.type || "unverified_segment",
-    activeSectionConfidence: analysis.confidence,
-    transitionType,
-    transitionDurationSec,
-    transitionNote: `${transitionReadable[transitionType]}${extraHint}`,
+    selectedStartSec: decision.selectedStartSec,
+    selectedEndSec: decision.selectedEndSec,
+    recommendedDurationSec: decision.recommendedDurationSec,
+    activeSectionLabel: decision.activeSectionLabel,
+    activeSectionType: decision.activeSectionType,
+    activeSectionConfidence: decision.activeSectionConfidence,
+    activeSectionConfidenceScore: decision.activeSectionConfidenceScore,
+    transitionType: decision.transitionType,
+    transitionDurationSec: decision.transitionDurationSec,
+    transitionNote: decision.transitionNote,
+    aiReason: decision.aiReason,
+    isManualOverride: decision.isManualOverride,
+    avoidSegments: decision.avoidSegments || [],
+    transitionPlan: decision.transitionPlan,
   };
 }
+

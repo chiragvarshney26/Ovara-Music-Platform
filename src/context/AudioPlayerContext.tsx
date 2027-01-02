@@ -1,12 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AutoMixProviderCapabilities,
+  DjTransitionPlan,
   EqPresetId,
   EqSettings,
   LyricsResult,
   PlaybackStatus,
   RepeatMode,
   Song,
+  TransitionIntensity,
 } from "../types/music";
 import { musicService, type ResolvedPlaybackResponse } from "../services/musicService";
 import { aiDjService } from "../services/aiDjService";
@@ -15,6 +17,13 @@ import { findTimelinePosition } from "../utils/lyricsTimeline";
 import { triggerHaptic } from "../utils/haptics";
 import { youtubePlayerAdapter } from "../services/youtubePlayerAdapter";
 import { analyzeDirectAudioStream } from "../utils/audioAnalyzer";
+import {
+  cacheCoreMixAnalysis,
+  clearCoreMixCache,
+  evaluateCoreMixPlaybackTick,
+  resolveCoreMixWindow,
+} from "../services/dj/CoreMixWindowManager";
+import { type TransitionStage } from "../services/dj/TransitionScheduler";
 import {
   evaluateMeaningfulListen,
   getLocalCalendarParts,
@@ -27,6 +36,8 @@ import { useLibrary } from "./LibraryContext";
 import { useToast } from "./ToastContext";
 
 export type ActiveEngine = "none" | "html5" | "youtube";
+export const PLAYBACK_SESSION_ENDED_EVENT = "ovara:playback-session-ended";
+const DJ_SESSION_STORAGE_KEY = "ovara_ai_dj_session_v2";
 
 export const EQ_FREQUENCIES = [60, 230, 910, 3600, 14000] as const;
 export const EQ_LABELS = ["60Hz", "230Hz", "910Hz", "3.6kHz", "14kHz"] as const;
@@ -47,7 +58,11 @@ export const EQ_PRESETS: Record<
 interface DjQueueOptions {
   autoMix?: boolean;
   playBestSection?: boolean;
+  avoidTuneEnabled?: boolean;
+  avoidStartingEnabled?: boolean;
   transitionDurationSec?: number;
+  intensity?: TransitionIntensity;
+  crossfadeMode?: "auto" | "manual";
 }
 
 interface AudioPlayerContextValue {
@@ -70,13 +85,23 @@ interface AudioPlayerContextValue {
   isGeneratingAiMix: boolean;
   autoMixEnabled: boolean;
   autoMixPlayBestSection: boolean;
+  avoidTuneEnabled: boolean;
+  avoidStartingEnabled: boolean;
   autoMixTransitionSec: number;
+  autoMixIntensity: TransitionIntensity;
+  autoMixCrossfadeMode: "auto" | "manual";
   isTransitionFading: boolean;
+  transitionProgress: number;
+  transitionStage: TransitionStage;
   isFullTrackOverride: boolean;
   providerCapabilities: AutoMixProviderCapabilities;
   setAutoMixEnabled: (enabled: boolean) => void;
   setAutoMixPlayBestSection: (bestSection: boolean) => void;
+  setAvoidTuneEnabled: (enabled: boolean) => void;
+  setAvoidStartingEnabled: (enabled: boolean) => void;
   setAutoMixTransitionSec: (seconds: number) => void;
+  setAutoMixIntensity: (intensity: TransitionIntensity) => void;
+  setAutoMixCrossfadeMode: (mode: "auto" | "manual") => void;
   playCurrentTrackFull: () => void;
   playTrack: (song: Song, contextQueue?: Song[]) => void;
   togglePlay: () => void;
@@ -97,14 +122,22 @@ interface AudioPlayerContextValue {
   reorderQueue: (fromIndex: number, toIndex: number) => void;
   saveQueueAsPlaylist: (title?: string) => boolean;
   clearQueue: () => void;
+  endPlaybackSession: () => void;
   setQueueAndPlay: (songs: Song[], startIndex?: number, startSeconds?: number) => void;
   setDjQueueAndPlay: (songs: Song[], startIndex?: number, options?: DjQueueOptions) => void;
   updateQueueTrackWindow: (
     trackId: string,
     startSec: number,
     endSec: number,
-    sectionLabel?: string
+    sectionLabel?: string,
+    metaPatch?: {
+      analysisProvenance?: Song["analysisProvenance"];
+      transitionPlan?: DjTransitionPlan;
+      aiReason?: string;
+      avoidSegments?: Song["avoidSegments"];
+    }
   ) => void;
+  applyTrackRangesPatch: (patches: Array<Partial<Song> & { id: string }>) => void;
   replaceUpcomingQueue: (upcomingSongs: Song[]) => void;
   setFullScreenOpen: (open: boolean) => void;
   setQueueOpen: (open: boolean) => void;
@@ -324,15 +357,53 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const [streamSupportsEq, setStreamSupportsEq] = useState(false);
 
   const [autoMixEnabled, setAutoMixEnabled] = useState(false);
-  const [autoMixPlayBestSection, setAutoMixPlayBestSection] = useState(true);
-  const [autoMixTransitionSec, setAutoMixTransitionSec] = useState(4);
+  const [autoMixPlayBestSection, setAutoMixPlayBestSectionState] = useState(true);
+  const [avoidTuneEnabled, setAvoidTuneEnabledState] = useState(true);
+  const [avoidStartingEnabled, setAvoidStartingEnabledState] = useState(true);
+  const [autoMixTransitionSec, setAutoMixTransitionSec] = useState(5);
+  const [autoMixIntensity, setAutoMixIntensity] = useState<TransitionIntensity>("balanced");
+  const [autoMixCrossfadeMode, setAutoMixCrossfadeMode] = useState<"auto" | "manual">("auto");
   const [isTransitionFading, setIsTransitionFading] = useState(false);
+  const [transitionProgress, setTransitionProgress] = useState(0);
+  const [transitionStage, setTransitionStage] = useState<TransitionStage>("idle");
   const [isFullTrackOverride, setIsFullTrackOverride] = useState(false);
   const autoMixTriggeredIdRef = useRef<string | null>(null);
+  const autoMixTriggeredReqRef = useRef<string | null>(null);
+  const hasEnteredCoreWindowRef = useRef<boolean>(false);
+  const expectedStartSecRef = useRef<number>(0);
+  const skippedAvoidSegmentIdsRef = useRef<Set<string>>(new Set());
+  const lastAvoidSkipMsRef = useRef<number>(0);
+  const avoidStartingRef = useRef(true);
+  const avoidTuneRef = useRef(true);
+  avoidStartingRef.current = avoidStartingEnabled;
+  avoidTuneRef.current = avoidTuneEnabled;
+
+  const setAvoidTuneEnabled = useCallback((enabled: boolean) => {
+    avoidTuneRef.current = enabled;
+    setAvoidTuneEnabledState(enabled);
+    setAutoMixPlayBestSectionState(enabled || avoidStartingRef.current);
+  }, []);
+
+  const setAvoidStartingEnabled = useCallback((enabled: boolean) => {
+    avoidStartingRef.current = enabled;
+    setAvoidStartingEnabledState(enabled);
+    setAutoMixPlayBestSectionState(avoidTuneRef.current || enabled);
+  }, []);
+
+  const setAutoMixPlayBestSection = useCallback((bestSection: boolean) => {
+    avoidTuneRef.current = bestSection;
+    avoidStartingRef.current = bestSection;
+    setAvoidTuneEnabledState(bestSection);
+    setAvoidStartingEnabledState(bestSection);
+    setAutoMixPlayBestSectionState(bestSection);
+  }, []);
   const prewarmedNextIdRef = useRef<string | null>(null);
   const prewarmedHtml5AudioRef = useRef<HTMLAudioElement | null>(null);
   const prewarmedHtml5UrlRef = useRef<string | null>(null);
+  const crossfadeDeckBRef = useRef<HTMLAudioElement | null>(null);
+  const crossfadeTrackIdRef = useRef<string | null>(null);
   const tailFadeIntervalRef = useRef<number | null>(null);
+  const coreMixMonitorRef = useRef<((posSec: number, durOverrideSec?: number) => void) | null>(null);
 
   const eqSupported = activeEngine === "html5" && streamSupportsEq;
   const eqUnsupportedReason =
@@ -839,6 +910,8 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     eqSettings,
     autoMixEnabled,
     autoMixPlayBestSection,
+    avoidTuneEnabled,
+    avoidStartingEnabled,
     autoMixTransitionSec,
   });
   stateRef.current = {
@@ -855,6 +928,8 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     eqSettings,
     autoMixEnabled,
     autoMixPlayBestSection,
+    avoidTuneEnabled,
+    avoidStartingEnabled,
     autoMixTransitionSec,
   };
 
@@ -1055,6 +1130,20 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     const audio = getActiveHtml5Audio();
 
     if (engine === "none") return;
+    // Halt any overlapping crossfade Deck B immediately so pausing never leaves a second stream playing
+    if (crossfadeDeckBRef.current) {
+      try {
+        crossfadeDeckBRef.current.pause();
+        crossfadeDeckBRef.current.volume = 0;
+      } catch {
+        // ignore
+      }
+      crossfadeDeckBRef.current = null;
+      crossfadeTrackIdRef.current = null;
+      setIsTransitionFading(false);
+      setTransitionStage("idle");
+      setTransitionProgress(0);
+    }
     samplePlaybackProgress({
       allowCommit: true,
       flushLibrary: true,
@@ -1146,17 +1235,44 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }, 32);
   }, [clearPauseFade, clearResumeFade, getActiveHtml5Audio, samplePlaybackProgress]);
 
+  const cleanupCrossfadeDeckB = useCallback(() => {
+    const deckB = crossfadeDeckBRef.current;
+    if (deckB) {
+      try {
+        deckB.pause();
+        deckB.volume = 0;
+      } catch {
+        // ignore cleanup error
+      }
+      crossfadeDeckBRef.current = null;
+    }
+    crossfadeTrackIdRef.current = null;
+  }, []);
+
   const stopAllEngines = useCallback(() => {
     if (fadeTimerRef.current) {
       window.clearInterval(fadeTimerRef.current);
       fadeTimerRef.current = null;
     }
+    if (tailFadeIntervalRef.current) {
+      window.clearInterval(tailFadeIntervalRef.current);
+      tailFadeIntervalRef.current = null;
+    }
+    cleanupCrossfadeDeckB();
     clearResumeFade();
     clearPauseFade(true);
-    audioRef.current?.pause();
-    directAudioRef.current?.pause();
+    try {
+      audioRef.current?.pause();
+    } catch {
+      // ignore
+    }
+    try {
+      directAudioRef.current?.pause();
+    } catch {
+      // ignore
+    }
     youtubePlayerAdapter.stop();
-  }, [clearPauseFade, clearResumeFade]);
+  }, [cleanupCrossfadeDeckB, clearPauseFade, clearResumeFade]);
 
   const startHtml5FullStream = useCallback(
     (song: Song, streamUrl: string, reqId: number, startSeconds = 0, isPrewarmed = false) => {
@@ -1178,6 +1294,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       ensureWebAudioGraph();
 
       const targetVol = stateRef.current.isMuted ? 0 : stateRef.current.volume;
+      expectedStartSecRef.current = startSeconds;
 
       const beginPlay = (el: HTMLAudioElement, supportsEq: boolean) => {
         usingFallbackAudioRef.current = !supportsEq;
@@ -1185,27 +1302,50 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         el.src = streamUrl;
         el.load();
         el.volume = 0;
-        if (startSeconds > 0.5) {
-          const applySeek = () => {
-            try {
+
+        const verifySeekAtStart = () => {
+          if (startSeconds <= 0.5) return;
+          try {
+            if (Math.abs((el.currentTime || 0) - startSeconds) > 1.4) {
+              isSeekingRef.current = true;
               el.currentTime = startSeconds;
-            } catch {
-              // ignore pre-seek failure
             }
-          };
+          } catch {
+            // ignore pre-seek failure until metadata loads
+          }
+        };
+
+        if (startSeconds > 0.5) {
           if (el.readyState >= 1) {
-            applySeek();
+            verifySeekAtStart();
           } else {
-            el.addEventListener("loadedmetadata", applySeek, { once: true });
+            el.addEventListener("loadedmetadata", verifySeekAtStart, { once: true });
           }
         }
+
         el.play()
           .then(() => {
             if (reqId !== playRequestIdRef.current) return;
+            verifySeekAtStart();
+            if (startSeconds > 0.5 && Math.abs((el.currentTime || 0) - startSeconds) > 1.6) {
+              el.addEventListener(
+                "seeked",
+                () => {
+                  if (reqId !== playRequestIdRef.current) return;
+                  isSeekingRef.current = false;
+                  hasEnteredCoreWindowRef.current = true;
+                  fadeToVolume(targetVol, 120);
+                },
+                { once: true }
+              );
+            } else {
+              isSeekingRef.current = false;
+              hasEnteredCoreWindowRef.current = true;
+              fadeToVolume(targetVol, isPrewarmed ? 110 : 170);
+            }
             setIsPlaying(true);
             setIsBuffering(false);
             setPlaybackStatus("playing");
-            fadeToVolume(targetVol, isPrewarmed ? 120 : 180);
             recordPlayed(song);
             if (supportsEq && !song.isPreviewOnly) {
               void analyzeDirectAudioStream(song.id, streamUrl).then((measurement) => {
@@ -1221,6 +1361,10 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
                           bpmSource: measurement.measuredBpm ? "verified_audio" : qItem.bpmSource,
                           energyScore: measurement.energyScore,
                           danceabilityScore: measurement.danceabilityScore,
+                          waveformPeaks: measurement.waveformPeaks || qItem.waveformPeaks,
+                          vocalActivityCurve:
+                            measurement.vocalActivityCurve || qItem.vocalActivityCurve,
+                          beatGridSec: measurement.beatGridSec || qItem.beatGridSec,
                         }
                       : qItem
                   )
@@ -1318,7 +1462,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           externalUrl: resolved.externalUrl || song.externalUrl,
         };
         setQueue((prev) => prev.map((item) => (item.id === song.id ? enriched : item)));
-        startHtml5FullStream(enriched, resolved.audioUrl, reqId, startSeconds);
+        const finalStart = stateRef.current.autoMixEnabled
+          ? resolveCoreMixWindow(enriched, enriched.duration).startSec
+          : startSeconds;
+        expectedStartSecRef.current = finalStart;
+        startHtml5FullStream(enriched, resolved.audioUrl, reqId, finalStart);
         return;
       }
 
@@ -1348,7 +1496,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           externalUrl: resolved.externalUrl || song.externalUrl,
         };
         setQueue((prev) => prev.map((item) => (item.id === song.id ? enriched : item)));
-        await startYouTubeFullStream(enriched, resolved.youtubeVideoId, reqId, startSeconds);
+        const finalStart = stateRef.current.autoMixEnabled
+          ? resolveCoreMixWindow(enriched, enriched.duration).startSec
+          : startSeconds;
+        expectedStartSecRef.current = finalStart;
+        await startYouTubeFullStream(enriched, resolved.youtubeVideoId, reqId, finalStart);
         return;
       }
 
@@ -1374,7 +1526,9 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           externalUrl: resolved.externalUrl || song.externalUrl,
         };
         setQueue((prev) => prev.map((item) => (item.id === song.id ? previewSong : item)));
-        startHtml5FullStream(previewSong, previewStream, reqId, Math.min(startSeconds, 28));
+        const previewStart = stateRef.current.autoMixEnabled ? 0 : Math.min(startSeconds, 24);
+        expectedStartSecRef.current = previewStart;
+        startHtml5FullStream(previewSong, previewStream, reqId, previewStart);
         return;
       }
 
@@ -1547,6 +1701,13 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       const reqId = ++playRequestIdRef.current;
       recoveryCountRef.current.set(song.id, 0);
       recoveryInFlightRef.current = null;
+      cacheCoreMixAnalysis(song);
+      expectedStartSecRef.current = startSeconds;
+      hasEnteredCoreWindowRef.current = startSeconds <= 1.5;
+      autoMixTriggeredIdRef.current = null;
+      autoMixTriggeredReqRef.current = null;
+      hasEnteredCoreWindowRef.current = true;
+      autoMixTriggeredReqRef.current = null;
       const excludedVideos = Array.from(failedYoutubeIdsRef.current.get(song.id) || []);
       const excludedAudios = Array.from(failedAudioUrlsRef.current.get(song.id) || []);
 
@@ -1575,6 +1736,8 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         directAudioRef.current?.pause();
       }
 
+      stateRef.current.queue = list;
+      stateRef.current.currentIndex = idx;
       setQueue(list);
       setCurrentIndex(idx);
       setCurrentTime(startSeconds);
@@ -1648,19 +1811,12 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         isShuffle: shuffle,
         repeatMode: repeat,
         autoMixEnabled: isAutoMix,
-        autoMixPlayBestSection: useBestSection,
       } = stateRef.current;
       if (q.length === 0) return;
 
       const getEntryStartSec = (candidate?: Song) => {
-        if (
-          isAutoMix &&
-          useBestSection &&
-          candidate &&
-          typeof candidate.selectedStartSec === "number" &&
-          candidate.selectedStartSec > 1
-        ) {
-          return candidate.selectedStartSec;
+        if (isAutoMix && candidate) {
+          return resolveCoreMixWindow(candidate, candidate.duration).startSec;
         }
         return 0;
       };
@@ -1669,6 +1825,10 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         clearResumeFade();
         clearPauseFade(true);
         const repeatStart = getEntryStartSec(q[idx]);
+        expectedStartSecRef.current = repeatStart;
+        hasEnteredCoreWindowRef.current = repeatStart <= 1.5;
+        autoMixTriggeredIdRef.current = null;
+        autoMixTriggeredReqRef.current = null;
         samplePlaybackProgress({
           allowCommit: true,
           flushLibrary: true,
@@ -1710,31 +1870,36 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         void loadAndPlayIndex(q, idx + 1, getEntryStartSec(q[idx + 1]));
       } else if (repeat === "all") {
         void loadAndPlayIndex(q, 0, getEntryStartSec(q[0]));
-      } else if (!forceAdvance) {
+      } else {
+        const endResetPos = isAutoMix ? getEntryStartSec(q[idx]) : 0;
         samplePlaybackProgress({
           allowCommit: true,
           flushLibrary: true,
           flushCloud: true,
           nextActive: false,
         });
+        flushActiveListeningSession(false, true);
         setIsPlaying(false);
         setPlaybackStatus("paused");
+        setIsTransitionFading(false);
+        setTransitionProgress(0);
+        setTransitionStage("idle");
         if (activeEngineRef.current === "youtube") {
           youtubePlayerAdapter.pause();
-          youtubePlayerAdapter.seekTo(0);
+          youtubePlayerAdapter.seekTo(endResetPos);
         } else {
           const audio = getActiveHtml5Audio();
           if (audio) {
             audio.pause();
-            audio.currentTime = 0;
+            audio.currentTime = endResetPos;
           }
         }
         samplePlaybackProgress({
           allowCommit: false,
-          resetToPos: 0,
+          resetToPos: endResetPos,
           nextActive: false,
         });
-        setCurrentTime(0);
+        setCurrentTime(endResetPos);
       }
     },
     [
@@ -1751,34 +1916,41 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const prevTrack = useCallback(
     (force?: boolean | unknown) => {
       const forcePrev = force === true;
+      const { queue: q, currentIndex: idx, repeatMode: repeat, autoMixEnabled: isAutoMix } =
+        stateRef.current;
+      const activeSong = q[idx];
+      const coreInSec =
+        isAutoMix && activeSong ? resolveCoreMixWindow(activeSong, activeSong.duration).startSec : 0;
+
       const currTime =
         activeEngineRef.current === "youtube"
           ? youtubePlayerAdapter.getCurrentTime()
           : getActiveHtml5Audio()?.currentTime ?? stateRef.current.currentTime;
 
-      if (!forcePrev && currTime > 3) {
+      if (!forcePrev && currTime > coreInSec + 3) {
         samplePlaybackProgress({
           allowCommit: true,
           flushLibrary: true,
           overridePos: currTime,
-          resetToPos: 0,
+          resetToPos: coreInSec,
         });
         if (activeEngineRef.current === "youtube") {
-          youtubePlayerAdapter.seekTo(0);
+          youtubePlayerAdapter.seekTo(coreInSec);
         } else {
           const audio = getActiveHtml5Audio();
-          if (audio) audio.currentTime = 0;
+          if (audio) audio.currentTime = coreInSec;
         }
-        setCurrentTime(0);
+        setCurrentTime(coreInSec);
         return;
       }
-      const { queue: q, currentIndex: idx, repeatMode: repeat } = stateRef.current;
       if (q.length === 0) return;
+      const getPrevStart = (candidate?: Song) =>
+        isAutoMix && candidate ? resolveCoreMixWindow(candidate, candidate.duration).startSec : 0;
       if (idx > 0) {
-        void loadAndPlayIndex(q, idx - 1, 0);
+        void loadAndPlayIndex(q, idx - 1, getPrevStart(q[idx - 1]));
       } else if (!forcePrev || repeat === "all") {
         if (q.length > 1) {
-          void loadAndPlayIndex(q, q.length - 1, 0);
+          void loadAndPlayIndex(q, q.length - 1, getPrevStart(q[q.length - 1]));
         }
       }
     },
@@ -1809,6 +1981,10 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
             !el.paused
           ) {
             samplePlaybackProgress({ allowCommit: true, overridePos: t });
+            coreMixMonitorRef.current?.(
+              t,
+              Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined
+            );
           }
           emitPlaybackClock("timeupdate", t);
         }
@@ -1828,6 +2004,9 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           const el = isFallbackEl ? directAudio : corsAudio;
           isSeekingRef.current = false;
           const t = el.currentTime || 0;
+          if (expectedStartSecRef.current > 0.5 && t >= expectedStartSecRef.current - 1.5) {
+            hasEnteredCoreWindowRef.current = true;
+          }
           samplePlaybackProgress({
             allowCommit: false,
             resetToPos: t,
@@ -1869,6 +2048,10 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
             setPlaybackStatus("playing");
             playbackStatusRef.current = "playing";
             samplePlaybackProgress({ allowCommit: false, resetToPos: t, nextActive: true });
+            coreMixMonitorRef.current?.(
+              t,
+              Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined
+            );
           }
           emitPlaybackClock("playing", t);
         }
@@ -2034,6 +2217,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
               setPlaybackStatus("playing");
               playbackStatusRef.current = "playing";
               samplePlaybackProgress({ allowCommit: false, resetToPos: t, nextActive: true });
+              coreMixMonitorRef.current?.(t, youtubePlayerAdapter.getDuration() || undefined);
             }
             setIsBuffering(false);
             emitPlaybackClock("playing", t);
@@ -2105,6 +2289,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
               !stateRef.current.isBuffering
             ) {
               samplePlaybackProgress({ allowCommit: true, overridePos: sec });
+              coreMixMonitorRef.current?.(sec, youtubePlayerAdapter.getDuration() || undefined);
             }
             emitPlaybackClock("timeupdate", sec);
           }
@@ -2250,6 +2435,23 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
 
   const seek = useCallback(
     (seconds: number) => {
+      cleanupCrossfadeDeckB();
+      setIsTransitionFading(false);
+      setTransitionProgress(0);
+      setTransitionStage("idle");
+      autoMixTriggeredIdRef.current = null;
+      // Synchronize Avoid Tune skip state with user manual seek position
+      const activeTrackForSeek = stateRef.current.queue[stateRef.current.currentIndex];
+      if (activeTrackForSeek?.avoidSegments?.length) {
+        for (const seg of activeTrackForSeek.avoidSegments) {
+          if (seconds < seg.startSec - 1) {
+            skippedAvoidSegmentIdsRef.current.delete(seg.id);
+          } else {
+            // Either scrubbed past it or directly inside it — avoid immediately bouncing user seek
+            skippedAvoidSegmentIdsRef.current.add(seg.id);
+          }
+        }
+      }
       if (activeEngineRef.current === "youtube") {
         samplePlaybackProgress({ allowCommit: true, flushLibrary: true });
         const maxDur = youtubePlayerAdapter.getDuration() || stateRef.current.duration || 0;
@@ -2296,7 +2498,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       setCurrentTime(clamped);
       emitPlaybackClock("seeked", clamped);
     },
-    [emitPlaybackClock, getActiveHtml5Audio, samplePlaybackProgress]
+    [cleanupCrossfadeDeckB, emitPlaybackClock, getActiveHtml5Audio, samplePlaybackProgress]
   );
 
   const setVolume = useCallback(
@@ -2408,7 +2610,8 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     [loadAndPlayIndex, showToast]
   );
 
-  const clearQueue = useCallback(() => {
+  const endPlaybackSession = useCallback(() => {
+    // 1. Commit any genuine elapsed listening time before resetting session state
     samplePlaybackProgress({
       allowCommit: true,
       flushLibrary: true,
@@ -2416,16 +2619,80 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       nextActive: false,
     });
     flushActiveListeningSession(false, false);
+
+    // 2. Invalidate every in-flight resolve, preload, or loadAndPlayIndex promise
+    playRequestIdRef.current += 1;
+
+    // 3. Cancel pending volume save or fade/transition timers
+    if (volumeSaveTimerRef.current !== null) {
+      window.clearTimeout(volumeSaveTimerRef.current);
+      volumeSaveTimerRef.current = null;
+    }
+    if (fadeTimerRef.current) {
+      window.clearInterval(fadeTimerRef.current);
+      fadeTimerRef.current = null;
+    }
+    if (tailFadeIntervalRef.current) {
+      window.clearInterval(tailFadeIntervalRef.current);
+      tailFadeIntervalRef.current = null;
+    }
+
+    // 4. Halt crossfade Deck B and release any prewarmed HTML5 standby audio
+    cleanupCrossfadeDeckB();
+    const prewarmedAudio = prewarmedHtml5AudioRef.current;
+    if (prewarmedAudio) {
+      try {
+        prewarmedAudio.pause();
+        prewarmedAudio.volume = 0;
+        prewarmedAudio.removeAttribute("src");
+        prewarmedAudio.load();
+      } catch {
+        // ignore cleanup error
+      }
+      prewarmedHtml5AudioRef.current = null;
+    }
+    prewarmedHtml5UrlRef.current = null;
+
+    // 5. Stop both HTML5 elements and both YouTube decks, releasing buffered resources
+    stopAllEngines();
+    for (const el of [audioRef.current, directAudioRef.current]) {
+      if (!el) continue;
+      try {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+      } catch {
+        // ignore release error
+      }
+    }
+
+    // 6. Reset Core Mix & transition tracking refs
+    clearCoreMixCache();
     posTrackerRef.current = null;
     activeSessionRef.current = null;
-    playRequestIdRef.current += 1;
-    stopAllEngines();
-    if (audioRef.current) audioRef.current.src = "";
-    if (directAudioRef.current) directAudioRef.current.src = "";
-    setActiveEngine("none");
-    setStreamSupportsEq(false);
+    autoMixTriggeredIdRef.current = null;
+    autoMixTriggeredReqRef.current = null;
+    prewarmedNextIdRef.current = null;
+    hasEnteredCoreWindowRef.current = false;
+    expectedStartSecRef.current = 0;
+    skippedAvoidSegmentIdsRef.current.clear();
+    lastAvoidSkipMsRef.current = 0;
+    isPauseFadingRef.current = false;
+    recoveryInFlightRef.current = null;
+    usingFallbackAudioRef.current = false;
+
+    // 7. Synchronously clear stateRef so concurrent listeners see inactive state immediately
     stateRef.current.queue = [];
     stateRef.current.currentIndex = -1;
+    stateRef.current.isPlaying = false;
+    stateRef.current.isBuffering = false;
+    stateRef.current.currentTime = 0;
+    stateRef.current.duration = 0;
+    stateRef.current.autoMixEnabled = false;
+
+    // 8. Clear React playback, DJ, overlay, and lyrics state
+    setActiveEngine("none");
+    setStreamSupportsEq(false);
     setQueue([]);
     setCurrentIndex(-1);
     setIsPlaying(false);
@@ -2433,8 +2700,53 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     setPlaybackStatus("idle");
     setCurrentTime(0);
     setDuration(0);
-    localStorage.removeItem(PLAYER_STATE_KEY);
-  }, [flushActiveListeningSession, samplePlaybackProgress, setActiveEngine, stopAllEngines]);
+    setAutoMixEnabled(false);
+    setIsTransitionFading(false);
+    setTransitionProgress(0);
+    setTransitionStage("idle");
+    setIsFullTrackOverride(false);
+    setFullScreenOpen(false);
+    setQueueOpen(false);
+    setCurrentLyrics(null);
+    setLyricsLoading(false);
+
+    // 9. Clear OS MediaSession metadata & controls if present
+    try {
+      if (typeof navigator !== "undefined" && "mediaSession" in navigator) {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = "none";
+      }
+    } catch {
+      // ignore unsupported mediaSession
+    }
+
+    // 10. Remove persisted player & DJ session state so nothing auto-restarts
+    try {
+      localStorage.removeItem(PLAYER_STATE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    try {
+      sessionStorage.removeItem(DJ_SESSION_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+
+    // 11. Broadcast termination so active DJ console/session views clear immediately
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event(PLAYBACK_SESSION_ENDED_EVENT));
+    }
+  }, [
+    cleanupCrossfadeDeckB,
+    flushActiveListeningSession,
+    samplePlaybackProgress,
+    setActiveEngine,
+    stopAllEngines,
+  ]);
+
+  const clearQueue = useCallback(() => {
+    endPlaybackSession();
+  }, [endPlaybackSession]);
 
   const removeFromQueue = useCallback(
     (index: number) => {
@@ -2451,13 +2763,9 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       if (index === curr) {
         const nextIdx = Math.min(curr, next.length - 1);
         const target = next[nextIdx];
-        const startSec =
-          stateRef.current.autoMixEnabled &&
-          stateRef.current.autoMixPlayBestSection &&
-          typeof target?.selectedStartSec === "number" &&
-          target.selectedStartSec > 1
-            ? target.selectedStartSec
-            : 0;
+        const startSec = stateRef.current.autoMixEnabled
+          ? resolveCoreMixWindow(target, target.duration).startSec
+          : 0;
         void loadAndPlayIndex(next, nextIdx, startSec);
         return;
       }
@@ -2522,14 +2830,16 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       if (songs.length === 0) return;
       const safeIdx = Math.max(0, Math.min(startIndex, songs.length - 1));
       const target = songs[safeIdx];
+      const isExistingDjQueue =
+        stateRef.current.autoMixEnabled && songs === stateRef.current.queue;
+      if (!isExistingDjQueue) {
+        setAutoMixEnabled(false);
+      }
       const computedStart =
         startSeconds > 0
           ? startSeconds
-          : stateRef.current.autoMixEnabled &&
-              stateRef.current.autoMixPlayBestSection &&
-              typeof target?.selectedStartSec === "number" &&
-              target.selectedStartSec > 1
-            ? target.selectedStartSec
+          : isExistingDjQueue
+            ? resolveCoreMixWindow(target, target.duration).startSec
             : 0;
       void loadAndPlayIndex(songs, safeIdx, computedStart);
     },
@@ -2539,29 +2849,52 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const setDjQueueAndPlay = useCallback(
     (songs: Song[], startIndex = 0, options?: DjQueueOptions) => {
       if (songs.length === 0) return;
-      const enableAutoMix = options?.autoMix ?? true;
-      const bestSection = options?.playBestSection ?? true;
-      setAutoMixEnabled(enableAutoMix);
-      setAutoMixPlayBestSection(bestSection);
-      if (typeof options?.transitionDurationSec === "number" && options.transitionDurationSec > 0) {
-        setAutoMixTransitionSec(options.transitionDurationSec);
+      if (webAudioCtxRef.current?.state === "suspended") {
+        void webAudioCtxRef.current.resume().catch(() => {});
       }
+      setAutoMixEnabled(true);
+      setAvoidTuneEnabledState(true);
+      setAvoidStartingEnabledState(true);
+      avoidTuneRef.current = true;
+      avoidStartingRef.current = true;
+      setAutoMixPlayBestSectionState(true);
+      setIsFullTrackOverride(false);
+      if (options?.intensity) {
+        setAutoMixIntensity(options.intensity);
+      }
+      if (options?.crossfadeMode) {
+        setAutoMixCrossfadeMode(options.crossfadeMode);
+      }
+      if (typeof options?.transitionDurationSec === "number" && options.transitionDurationSec > 0) {
+        setAutoMixTransitionSec(Math.max(2, Math.min(12, options.transitionDurationSec)));
+      }
+      for (const s of songs) {
+        cacheCoreMixAnalysis(s);
+      }
+      // Warm server pre-analysis cache silently for queued tracks
+      void aiDjService.preanalyzeDjQueue(songs.slice(0, 12)).catch(() => {});
+
       const safeIdx = Math.max(0, Math.min(startIndex, songs.length - 1));
       const target = songs[safeIdx];
-      const computedStart =
-        enableAutoMix &&
-        bestSection &&
-        typeof target?.selectedStartSec === "number" &&
-        target.selectedStartSec > 1
-          ? target.selectedStartSec
-          : 0;
+      const computedStart = resolveCoreMixWindow(target, target.duration).startSec;
       void loadAndPlayIndex(songs, safeIdx, computedStart);
     },
     [loadAndPlayIndex]
   );
 
   const updateQueueTrackWindow = useCallback(
-    (trackId: string, startSec: number, endSec: number, sectionLabel?: string) => {
+    (
+      trackId: string,
+      startSec: number,
+      endSec: number,
+      sectionLabel?: string,
+      metaPatch?: {
+        analysisProvenance?: Song["analysisProvenance"];
+        transitionPlan?: DjTransitionPlan;
+        aiReason?: string;
+        avoidSegments?: Song["avoidSegments"];
+      }
+    ) => {
       if (stateRef.current.queue[stateRef.current.currentIndex]?.id === trackId) {
         setIsFullTrackOverride(false);
       }
@@ -2574,9 +2907,37 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
                 selectedEndSec: Math.max(Math.round(startSec) + 12, Math.round(endSec)),
                 recommendedTransitionSec: Math.max(Math.round(startSec) + 12, Math.round(endSec)),
                 activeSectionLabel: sectionLabel || song.activeSectionLabel,
+                analysisProvenance:
+                  metaPatch?.analysisProvenance ??
+                  (sectionLabel && sectionLabel !== "Custom Range"
+                    ? song.analysisProvenance
+                    : "manual_override"),
+                transitionPlan: metaPatch?.transitionPlan ?? song.transitionPlan,
+                aiReason: metaPatch?.aiReason ?? song.aiReason,
+                avoidSegments:
+                  metaPatch?.avoidSegments !== undefined
+                    ? metaPatch.avoidSegments
+                    : sectionLabel === "Custom Range"
+                      ? []
+                      : song.avoidSegments,
               }
             : song
         )
+      );
+    },
+    []
+  );
+
+  const applyTrackRangesPatch = useCallback(
+    (patches: Array<Partial<Song> & { id: string }>) => {
+      if (!patches || patches.length === 0) return;
+      const byId = new Map(patches.map((p) => [p.id, p]));
+      skippedAvoidSegmentIdsRef.current.clear();
+      setQueue((prev) =>
+        prev.map((song) => {
+          const patch = byId.get(song.id);
+          return patch ? { ...song, ...patch } : song;
+        })
       );
     },
     []
@@ -2797,12 +3158,21 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }
   }, [currentTime, currentTrack, duration]);
 
-  // Auto-Mix DJ section-aware playback monitor, immediate Deck B pre-bufferer, & zero-pause handoff
+  // Auto-Mix Core Mix Window monitor, Deck B pre-bufferer, & dual-deck crossfade handoff
   useEffect(() => {
     autoMixTriggeredIdRef.current = null;
+    autoMixTriggeredReqRef.current = null;
     prewarmedNextIdRef.current = null;
+    skippedAvoidSegmentIdsRef.current.clear();
+    lastAvoidSkipMsRef.current = 0;
+    cleanupCrossfadeDeckB();
     setIsTransitionFading(false);
+    setTransitionProgress(0);
+    setTransitionStage("idle");
     setIsFullTrackOverride(false);
+    if (currentTrack) {
+      cacheCoreMixAnalysis(currentTrack);
+    }
     // Restore master volume smoothly when track switches
     const targetVol = stateRef.current.isMuted ? 0 : stateRef.current.volume;
     if (activeEngineRef.current === "youtube") {
@@ -2811,9 +3181,54 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       const audio = getActiveHtml5Audio();
       if (audio) audio.volume = targetVol;
     }
-  }, [currentTrack?.id, getActiveHtml5Audio]);
+  }, [cleanupCrossfadeDeckB, currentTrack?.id, getActiveHtml5Audio]);
 
-  // Pre-resolve & pre-buffer Deck B immediately while Deck A plays (works in both Auto-Mix and PLAY FULL)
+  const prewarmStandbyCandidate = useCallback(
+    (cand: Song) => {
+      if (!cand) return;
+      const nextStartSec = stateRef.current.autoMixEnabled
+        ? resolveCoreMixWindow(cand, cand.duration).startSec
+        : 0;
+
+      if (cand.youtubeVideoId) {
+        void youtubePlayerAdapter.prewarmNext(cand.youtubeVideoId, nextStartSec);
+      } else if (
+        (cand.playbackSource === "jamendo_stream" || cand.playbackSource === "itunes_preview") &&
+        cand.audioUrl &&
+        prewarmedHtml5UrlRef.current !== cand.audioUrl
+      ) {
+        try {
+          prewarmedHtml5UrlRef.current = cand.audioUrl;
+          const standbyAudio = prewarmedHtml5AudioRef.current || new Audio();
+          standbyAudio.crossOrigin = "anonymous";
+          standbyAudio.preload = "auto";
+          standbyAudio.src = cand.audioUrl;
+          standbyAudio.volume = 0;
+          if (nextStartSec > 0.5) {
+            const seekStandby = () => {
+              try {
+                standbyAudio.currentTime = nextStartSec;
+              } catch {
+                // ignore standby seek failure
+              }
+            };
+            if (standbyAudio.readyState >= 1) {
+              seekStandby();
+            } else {
+              standbyAudio.addEventListener("loadedmetadata", seekStandby, { once: true });
+            }
+          }
+          standbyAudio.load();
+          prewarmedHtml5AudioRef.current = standbyAudio;
+        } catch {
+          // ignore standby HTML5 prebuffer failure
+        }
+      }
+    },
+    []
+  );
+
+  // Pre-resolve & pre-buffer Deck B immediately while Deck A plays
   useEffect(() => {
     if (!isPlaying || !currentTrack || isBuffering) return;
 
@@ -2828,213 +3243,354 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       const cand = targetIdx >= 0 ? queue[targetIdx] : null;
       if (!cand) continue;
 
-      // 1. Pre-resolve playback metadata if missing
       if (!cand.audioUrl && !cand.youtubeVideoId && prewarmedNextIdRef.current !== cand.id) {
         if (offset === 1) prewarmedNextIdRef.current = cand.id;
+        const prewarmReqId = playRequestIdRef.current;
         void musicService
           .resolvePlayback(cand.id)
           .then((resolved) => {
-            if (!resolved.fullPlaybackAvailable) return;
-            setQueue((prev) =>
-              prev.map((item) =>
-                item.id === cand.id
-                  ? {
-                      ...item,
-                      provider: resolved.playbackSource === "jamendo_stream" ? "jamendo" : "youtube",
-                      providerTrackId: resolved.providerTrackId,
-                      audioUrl: resolved.audioUrl || item.audioUrl,
-                      youtubeVideoId: resolved.youtubeVideoId || item.youtubeVideoId,
-                      fallbackYoutubeVideoIds: resolved.fallbackYoutubeVideoIds,
-                      playbackSource:
-                        resolved.playbackSource === "jamendo_stream"
-                          ? "jamendo_stream"
-                          : "youtube_iframe",
-                      playbackType: "full",
-                      isPreviewOnly: false,
-                      fullPlaybackAvailable: true,
-                      duration: resolved.durationSec || item.duration,
-                    }
-                  : item
-              )
-            );
+            if (
+              prewarmReqId !== playRequestIdRef.current ||
+              stateRef.current.queue.length === 0 ||
+              !stateRef.current.isPlaying
+            ) {
+              return;
+            }
+            if (!resolved.fullPlaybackAvailable && !resolved.audioUrl) return;
+            const enrichedCand: Song = {
+              ...cand,
+              provider:
+                resolved.playbackSource === "jamendo_stream"
+                  ? "jamendo"
+                  : resolved.playbackSource === "itunes_preview"
+                    ? "itunes"
+                    : "youtube",
+              providerTrackId: resolved.providerTrackId,
+              audioUrl: resolved.audioUrl || cand.audioUrl,
+              youtubeVideoId: resolved.youtubeVideoId || cand.youtubeVideoId,
+              fallbackYoutubeVideoIds: resolved.fallbackYoutubeVideoIds,
+              playbackSource: resolved.playbackSource,
+              playbackType: resolved.playbackType,
+              isPreviewOnly: resolved.playbackType === "preview",
+              fullPlaybackAvailable: resolved.fullPlaybackAvailable,
+              duration: resolved.durationSec || cand.duration,
+            };
+            setQueue((prev) => prev.map((item) => (item.id === cand.id ? enrichedCand : item)));
+            if (offset === 1) {
+              prewarmStandbyCandidate(enrichedCand);
+            }
           })
           .catch(() => {});
       }
 
-      // 2. For immediate Deck B (offset === 1), silently pre-buffer its stream/video in standby deck!
-      if (offset === 1) {
-        const nextStartSec =
-          autoMixEnabled &&
-          autoMixPlayBestSection &&
-          typeof cand.selectedStartSec === "number" &&
-          cand.selectedStartSec > 1
-            ? cand.selectedStartSec
-            : 0;
-
-        if (cand.youtubeVideoId) {
-          void youtubePlayerAdapter.prewarmNext(cand.youtubeVideoId, nextStartSec);
-        } else if (
-          cand.playbackSource === "jamendo_stream" &&
-          cand.audioUrl &&
-          prewarmedHtml5UrlRef.current !== cand.audioUrl
-        ) {
-          try {
-            prewarmedHtml5UrlRef.current = cand.audioUrl;
-            const standbyAudio = prewarmedHtml5AudioRef.current || new Audio();
-            standbyAudio.crossOrigin = "anonymous";
-            standbyAudio.preload = "auto";
-            standbyAudio.src = cand.audioUrl;
-            if (nextStartSec > 1) {
-              standbyAudio.addEventListener(
-                "loadedmetadata",
-                () => {
-                  try {
-                    standbyAudio.currentTime = nextStartSec;
-                  } catch {
-                    // ignore standby seek failure
-                  }
-                },
-                { once: true }
-              );
-            }
-            standbyAudio.load();
-            prewarmedHtml5AudioRef.current = standbyAudio;
-          } catch {
-            // ignore standby HTML5 prebuffer failure
-          }
-        }
+      if (offset === 1 && (cand.youtubeVideoId || cand.audioUrl)) {
+        prewarmStandbyCandidate(cand);
       }
     }
   }, [
-    autoMixEnabled,
-    autoMixPlayBestSection,
     currentIndex,
     currentTrack,
     isBuffering,
     isPlaying,
+    prewarmStandbyCandidate,
     queue,
     repeatMode,
   ]);
 
-  useEffect(() => {
-    if (!autoMixEnabled || !isPlaying || !currentTrack) {
-      setIsTransitionFading(false);
-      return;
-    }
+  // Real-time event-driven Core Mix Window enforcer (called directly from audio timeupdate/playing events)
+  coreMixMonitorRef.current = (posSec: number, durOverrideSec?: number) => {
+    const s = stateRef.current;
+    if (!s.autoMixEnabled || !s.isPlaying || s.isBuffering || isPauseFadingRef.current) return;
+    const track = s.queue[s.currentIndex];
+    if (!track) return;
 
-    const effDuration = Math.max(1, duration || currentTrack.duration || 210);
+    const triggerKey = `${playRequestIdRef.current}:${track.id}`;
+    const effDur = durOverrideSec && durOverrideSec > 0 ? durOverrideSec : s.duration || track.duration || 210;
+
     const nextIdx =
-      currentIndex + 1 < queue.length
-        ? currentIndex + 1
-        : repeatMode === "all" && queue.length > 1
+      s.currentIndex + 1 < s.queue.length
+        ? s.currentIndex + 1
+        : s.repeatMode === "all" && s.queue.length > 1
           ? 0
           : -1;
-    const nextSong = nextIdx >= 0 ? queue[nextIdx] : null;
-    if (!nextSong) return;
+    const nextSong = nextIdx >= 0 ? s.queue[nextIdx] : null;
 
-    // When PLAY FULL is active, let the song play completely and hand off cleanly with minimal tail gap
-    if (isFullTrackOverride) {
-      setIsTransitionFading(false);
-      const fullCutSec = Math.max(4, effDuration - 0.55);
-      if (currentTime >= fullCutSec && autoMixTriggeredIdRef.current !== currentTrack.id) {
-        autoMixTriggeredIdRef.current = currentTrack.id;
-        nextTrack();
-      }
-      return;
+    const decision = evaluateCoreMixPlaybackTick({
+      track,
+      currentTimeSec: posSec,
+      durationSec: effDur,
+      nextTrack: nextSong,
+      hasEnteredWindow: hasEnteredCoreWindowRef.current,
+      alreadyTriggered:
+        autoMixTriggeredReqRef.current === triggerKey ||
+        autoMixTriggeredIdRef.current === track.id,
+      isPlaying: s.isPlaying,
+      isBuffering: s.isBuffering,
+      isSeeking: isSeekingRef.current,
+      isTransitionFading,
+      lastAvoidSkipMs: lastAvoidSkipMsRef.current,
+      nowMs: Date.now(),
+      skippedAvoidIds: skippedAvoidSegmentIdsRef.current,
+      crossfadeMode: autoMixCrossfadeMode,
+      manualCrossfadeSec: s.autoMixTransitionSec,
+      intensity: autoMixIntensity,
+    });
+
+    if (
+      !hasEnteredCoreWindowRef.current &&
+      decision.window.startSec > 2 &&
+      posSec >= decision.window.startSec - 1.5
+    ) {
+      hasEnteredCoreWindowRef.current = true;
     }
 
-    const rawEnd =
-      currentTrack.selectedEndSec ??
-      currentTrack.recommendedTransitionSec ??
-      Math.max(20, effDuration - 4);
-    const targetEndSec = Math.max(16, Math.min(effDuration - 0.6, rawEnd));
+    if (decision.action === "noop") return;
 
-    // Smooth 3–5s ending fade before OUT
-    const configuredFade =
-      currentTrack.transitionDurationSec && currentTrack.transitionDurationSec >= 3
-        ? currentTrack.transitionDurationSec
-        : autoMixTransitionSec || 4;
-    const fadeWindowSec = Math.max(3.0, Math.min(5.0, configuredFade));
-    const fadeStartSec = Math.max(4, targetEndSec - fadeWindowSec);
-
-    if (currentTime >= fadeStartSec && currentTime < targetEndSec) {
-      setIsTransitionFading(true);
-      const remainingRatio = Math.max(0, Math.min(1, (targetEndSec - currentTime) / fadeWindowSec));
-      const baseVol = isMuted ? 0 : volume;
-      // Smooth continuous volume drop down near zero before OUT
-      const gainCurve = 0.04 + Math.pow(remainingRatio, 1.35) * 0.96;
-      const fadedVol = Math.max(0, baseVol * gainCurve);
+    if (decision.action === "enforce_in_boundary") {
+      hasEnteredCoreWindowRef.current = true;
+      isSeekingRef.current = true;
+      const seekIn = decision.seekToSec;
+      samplePlaybackProgress({
+        allowCommit: false,
+        resetToPos: seekIn,
+        nextActive: true,
+      });
       if (activeEngineRef.current === "youtube") {
-        youtubePlayerAdapter.setVolume(fadedVol);
+        youtubePlayerAdapter.seekTo(seekIn);
       } else {
         const audio = getActiveHtml5Audio();
-        if (audio) audio.volume = fadedVol;
+        if (audio) audio.currentTime = seekIn;
+      }
+      isSeekingRef.current = false;
+      setCurrentTime(seekIn);
+      emitPlaybackClock("seeked", seekIn);
+      return;
+    }
+
+    if (decision.action === "skip_avoid_segment") {
+      skippedAvoidSegmentIdsRef.current.add(decision.segmentId);
+      lastAvoidSkipMsRef.current = Date.now();
+      const jumpTo = decision.jumpToSec;
+      samplePlaybackProgress({
+        allowCommit: true,
+        flushLibrary: true,
+        overridePos: posSec,
+        resetToPos: jumpTo,
+        nextActive: true,
+      });
+      isSeekingRef.current = true;
+      if (activeEngineRef.current === "youtube") {
+        youtubePlayerAdapter.setRawOutputVolume((s.isMuted ? 0 : s.volume) * 0.25);
+        youtubePlayerAdapter.seekTo(jumpTo);
+        rampOutputVolumeToTarget(0.25, 180);
+      } else {
+        const audio = getActiveHtml5Audio();
+        if (audio) {
+          audio.volume = (s.isMuted ? 0 : s.volume) * 0.25;
+          audio.currentTime = jumpTo;
+          rampOutputVolumeToTarget(0.25, 180);
+        }
+      }
+      isSeekingRef.current = false;
+      setCurrentTime(jumpTo);
+      emitPlaybackClock("seeked", jumpTo);
+      return;
+    }
+
+    if (decision.action === "prepare_next") {
+      if (webAudioCtxRef.current?.state === "suspended") {
+        void webAudioCtxRef.current.resume().catch(() => {});
+      }
+      if (nextSong) {
+        prewarmStandbyCandidate(nextSong);
+      }
+      if (transitionStage !== "preparing") {
+        setTransitionStage("preparing");
+        setTransitionProgress(0);
+        setIsTransitionFading(false);
       }
       return;
     }
 
-    if (currentTime >= targetEndSec && autoMixTriggeredIdRef.current !== currentTrack.id) {
-      autoMixTriggeredIdRef.current = currentTrack.id;
-      setIsTransitionFading(false);
+    if (decision.action === "crossfade" && nextSong) {
+      setIsTransitionFading(true);
+      setTransitionStage("crossfading");
+      setTransitionProgress(decision.progress);
 
-      // Overlapping crossfade tail when active engine is HTML5 direct stream and next stream is Jamendo
-      const activeAudio = getActiveHtml5Audio();
-      if (
+      const baseVol = s.isMuted ? 0 : s.volume;
+      if (activeEngineRef.current === "youtube") {
+        youtubePlayerAdapter.setVolume(Math.max(0, baseVol * decision.deckAGain));
+      } else {
+        const audio = getActiveHtml5Audio();
+        if (audio) audio.volume = Math.max(0, baseVol * decision.deckAGain);
+      }
+
+      const canDualHtml5Overlap =
         activeEngineRef.current === "html5" &&
-        activeAudio &&
-        activeAudio.src &&
-        nextSong.playbackSource === "jamendo_stream"
-      ) {
+        Boolean(nextSong.audioUrl) &&
+        (nextSong.playbackSource === "jamendo_stream" || nextSong.playbackSource === "itunes_preview");
+
+      if (canDualHtml5Overlap && nextSong.audioUrl) {
+        if (crossfadeTrackIdRef.current !== nextSong.id) {
+          crossfadeTrackIdRef.current = nextSong.id;
+          const deckB =
+            prewarmedHtml5AudioRef.current && prewarmedHtml5UrlRef.current === nextSong.audioUrl
+              ? prewarmedHtml5AudioRef.current
+              : new Audio();
+          if (deckB.src !== nextSong.audioUrl) {
+            deckB.crossOrigin = "anonymous";
+            deckB.preload = "auto";
+            deckB.src = nextSong.audioUrl;
+          }
+          deckB.volume = 0;
+          const nextEntrySec = decision.nextStartSec;
+          const startDeckB = () => {
+            if (crossfadeTrackIdRef.current !== nextSong.id) return;
+            try {
+              if (nextEntrySec > 0.5 && Math.abs((deckB.currentTime || 0) - nextEntrySec) > 1.2) {
+                deckB.currentTime = nextEntrySec;
+              }
+            } catch {
+              // ignore seek race
+            }
+            void deckB.play().catch(() => {
+              try {
+                deckB.removeAttribute("crossorigin");
+                deckB.load();
+                deckB.volume = Math.max(0, baseVol * decision.deckBGain);
+                void deckB.play().catch(() => {});
+              } catch {
+                // ignore
+              }
+            });
+          };
+          crossfadeDeckBRef.current = deckB;
+          if (deckB.readyState >= 1) {
+            startDeckB();
+          } else {
+            deckB.addEventListener("loadedmetadata", startDeckB, { once: true });
+            deckB.load();
+          }
+        }
+        if (crossfadeDeckBRef.current) {
+          crossfadeDeckBRef.current.volume = Math.max(0, Math.min(1, baseVol * decision.deckBGain));
+        }
+      }
+      return;
+    }
+
+    if (decision.action === "complete_transition") {
+      autoMixTriggeredReqRef.current = triggerKey;
+      autoMixTriggeredIdRef.current = track.id;
+      setIsTransitionFading(false);
+      setTransitionStage("completing");
+      setTransitionProgress(1);
+
+      const deckB = crossfadeDeckBRef.current;
+      const promotedDeckBOffset =
+        deckB &&
+        !deckB.paused &&
+        Number.isFinite(deckB.currentTime) &&
+        deckB.currentTime >= Math.max(0, decision.nextStartSec - 0.5)
+          ? deckB.currentTime
+          : undefined;
+
+      if (deckB) {
         try {
           if (tailFadeIntervalRef.current) {
             window.clearInterval(tailFadeIntervalRef.current);
           }
-          const tail = new Audio(activeAudio.src);
-          if (!usingFallbackAudioRef.current) {
-            tail.crossOrigin = "anonymous";
-          }
-          tail.currentTime = activeAudio.currentTime;
-          tail.volume = activeAudio.volume;
-          void tail.play().catch(() => {});
           let step = 0;
-          const totalSteps = 10;
-          const startTailVol = tail.volume;
+          const totalSteps = 5;
+          const startBVol = deckB.volume;
+          crossfadeDeckBRef.current = null;
+          crossfadeTrackIdRef.current = null;
           tailFadeIntervalRef.current = window.setInterval(() => {
             step += 1;
-            tail.volume = Math.max(0, startTailVol * (1 - step / totalSteps));
+            deckB.volume = Math.max(0, startBVol * (1 - step / totalSteps));
             if (step >= totalSteps) {
-              tail.pause();
-              tail.src = "";
+              deckB.pause();
+              deckB.src = "";
               if (tailFadeIntervalRef.current) {
                 window.clearInterval(tailFadeIntervalRef.current);
                 tailFadeIntervalRef.current = null;
               }
             }
-          }, 90);
+          }, 50);
         } catch {
-          // ignore tail clone failure
+          cleanupCrossfadeDeckB();
+        }
+      } else if (
+        activeEngineRef.current === "html5" &&
+        nextSong?.playbackSource === "jamendo_stream"
+      ) {
+        const activeAudio = getActiveHtml5Audio();
+        if (activeAudio && activeAudio.src) {
+          try {
+            if (tailFadeIntervalRef.current) {
+              window.clearInterval(tailFadeIntervalRef.current);
+            }
+            const tail = new Audio(activeAudio.src);
+            if (!usingFallbackAudioRef.current) {
+              tail.crossOrigin = "anonymous";
+            }
+            tail.currentTime = activeAudio.currentTime;
+            tail.volume = activeAudio.volume;
+            void tail.play().catch(() => {});
+            let step = 0;
+            const totalSteps = 8;
+            const startTailVol = tail.volume;
+            tailFadeIntervalRef.current = window.setInterval(() => {
+              step += 1;
+              tail.volume = Math.max(0, startTailVol * (1 - step / totalSteps));
+              if (step >= totalSteps) {
+                tail.pause();
+                tail.src = "";
+                if (tailFadeIntervalRef.current) {
+                  window.clearInterval(tailFadeIntervalRef.current);
+                  tailFadeIntervalRef.current = null;
+                }
+              }
+            }, 70);
+          } catch {
+            // ignore tail clone failure
+          }
         }
       }
 
-      // Trigger instant handoff; Deck B receives full target volume cleanly inside startYouTubeFullStream/startHtml5FullStream
-      nextTrack();
+      if (typeof promotedDeckBOffset === "number" && nextIdx >= 0) {
+        void loadAndPlayIndex(s.queue, nextIdx, promotedDeckBOffset);
+      } else if (nextIdx >= 0 && nextSong) {
+        void loadAndPlayIndex(s.queue, nextIdx, decision.nextStartSec);
+      } else {
+        nextTrack();
+      }
+      return;
     }
-  }, [
-    autoMixEnabled,
-    autoMixTransitionSec,
-    currentIndex,
-    currentTime,
-    currentTrack,
-    duration,
-    getActiveHtml5Audio,
-    isFullTrackOverride,
-    isMuted,
-    isPlaying,
-    nextTrack,
-    queue,
-    repeatMode,
-    volume,
-  ]);
+
+    if (decision.action === "complete_queue_end") {
+      autoMixTriggeredReqRef.current = triggerKey;
+      autoMixTriggeredIdRef.current = track.id;
+      nextTrack();
+      return;
+    }
+
+    if (decision.action === "reset_idle" && transitionStage !== "idle") {
+      setIsTransitionFading(false);
+      setTransitionProgress(0);
+      setTransitionStage("idle");
+    }
+  };
+
+  // Clear crossfade state cleanly whenever DJ auto-mix turns off or playback pauses
+  useEffect(() => {
+    if (!autoMixEnabled || !isPlaying || !currentTrack) {
+      cleanupCrossfadeDeckB();
+      setIsTransitionFading(false);
+      setTransitionProgress(0);
+      setTransitionStage("idle");
+    }
+  }, [autoMixEnabled, cleanupCrossfadeDeckB, currentTrack, isPlaying]);
 
   const getPlaybackTime = useCallback(
     () => ({
@@ -3079,13 +3635,23 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       isGeneratingAiMix,
       autoMixEnabled,
       autoMixPlayBestSection,
+      avoidTuneEnabled,
+      avoidStartingEnabled,
       autoMixTransitionSec,
+      autoMixIntensity,
+      autoMixCrossfadeMode,
       isTransitionFading,
+      transitionProgress,
+      transitionStage,
       isFullTrackOverride,
       providerCapabilities,
       setAutoMixEnabled,
       setAutoMixPlayBestSection,
+      setAvoidTuneEnabled,
+      setAvoidStartingEnabled,
       setAutoMixTransitionSec,
+      setAutoMixIntensity,
+      setAutoMixCrossfadeMode,
       playCurrentTrackFull,
       playTrack,
       togglePlay,
@@ -3106,9 +3672,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       reorderQueue,
       saveQueueAsPlaylist,
       clearQueue,
+      endPlaybackSession,
       setQueueAndPlay,
       setDjQueueAndPlay,
       updateQueueTrackWindow,
+      applyTrackRangesPatch,
       replaceUpcomingQueue,
       setFullScreenOpen,
       setQueueOpen,
@@ -3143,13 +3711,23 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       isGeneratingAiMix,
       autoMixEnabled,
       autoMixPlayBestSection,
+      avoidTuneEnabled,
+      avoidStartingEnabled,
       autoMixTransitionSec,
+      autoMixIntensity,
+      autoMixCrossfadeMode,
       isTransitionFading,
+      transitionProgress,
+      transitionStage,
       isFullTrackOverride,
       providerCapabilities,
       setAutoMixEnabled,
       setAutoMixPlayBestSection,
+      setAvoidTuneEnabled,
+      setAvoidStartingEnabled,
       setAutoMixTransitionSec,
+      setAutoMixIntensity,
+      setAutoMixCrossfadeMode,
       playCurrentTrackFull,
       playTrack,
       togglePlay,
@@ -3170,9 +3748,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       reorderQueue,
       saveQueueAsPlaylist,
       clearQueue,
+      endPlaybackSession,
       setQueueAndPlay,
       setDjQueueAndPlay,
       updateQueueTrackWindow,
+      applyTrackRangesPatch,
       replaceUpcomingQueue,
       setFullScreenOpen,
       setQueueOpen,

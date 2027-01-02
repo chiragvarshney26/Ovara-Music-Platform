@@ -2,12 +2,15 @@ import { api } from "./api";
 import { auth } from "./firebase";
 import type {
   AiDjMix,
+  AvoidTuneSegment,
   DjArtistOption,
   DjSessionPayload,
   DjSessionResponse,
+  DjTransitionPlan,
   SkippedTrackFeedback,
   Song,
   SongSection,
+  TransitionIntensity,
   TransitionPreset,
   TransitionType,
 } from "../types/music";
@@ -53,14 +56,27 @@ export interface TrackAnalysisResult {
   analysis: {
     trackId: string;
     durationSec: number;
+    bpm?: number | null;
     estimatedTempoBpm: number | null;
     bpmSource: "verified_audio" | "metadata" | "estimated" | "unknown";
+    bpmConfidence?: number;
+    tempoStability?: "steady" | "variable" | "rubato";
     musicalKey: string | null;
     camelotKey: string | null;
     energyScore: number;
     danceabilityScore: number;
+    dynamicRangeScore?: number;
+    percussionProfile?: "tabla_dhol" | "electronic_kick" | "acoustic_light" | "ambient" | "mixed";
+    isLiveRecording?: boolean;
     styleCluster: string;
     verifiedStructure: boolean;
+    overallConfidenceScore?: number;
+    analysisStatus?: "pending" | "analyzing" | "ready" | "fallback" | "failed";
+    analysisProvenance?: "verified_audio" | "verified_lyrics" | "metadata_estimated" | "manual_override";
+    waveformPeaks?: number[];
+    vocalActivityCurve?: number[];
+    beatGridSec?: number[];
+    phraseBoundariesSec?: number[];
     sections: SongSection[];
   };
   window: {
@@ -70,9 +86,15 @@ export interface TrackAnalysisResult {
     activeSectionLabel: string;
     activeSectionType: SongSection["type"];
     activeSectionConfidence: "verified_lyrics" | "verified_audio" | "estimated_unverified";
+    activeSectionConfidenceScore?: number;
+    analysisProvenance?: Song["analysisProvenance"];
     transitionType: TransitionType;
     transitionDurationSec: number;
     transitionNote: string;
+    aiReason?: string;
+    isManualOverride?: boolean;
+    avoidSegments?: AvoidTuneSegment[];
+    transitionPlan?: DjTransitionPlan;
   };
 }
 
@@ -84,6 +106,9 @@ export interface SaveTrackMeasurementPayload {
   peakStartSec?: number;
   peakEndSec?: number;
   durationSec?: number;
+  waveformPeaks?: number[];
+  vocalActivityCurve?: number[];
+  beatGridSec?: number[];
 }
 
 export const aiService = {
@@ -144,10 +169,14 @@ export const aiService = {
     mode?: string;
     phase?: string;
     transitionPreset?: TransitionPreset;
+    transitionIntensity?: TransitionIntensity;
+    crossfadeDurationSec?: number | null;
     playBestSection?: boolean;
+    avoidTuneEnabled?: boolean;
+    avoidStartingEnabled?: boolean;
   }): Promise<TrackAnalysisResult> {
     const { data } = await api.post<TrackAnalysisResult>("/ai-dj/analyze-track", payload, {
-      timeout: 8000,
+      timeout: 12000,
     });
     return data;
   },
@@ -157,14 +186,71 @@ export const aiService = {
     mode?: string;
     phase?: string;
     transitionPreset?: TransitionPreset;
+    transitionIntensity?: TransitionIntensity;
+    crossfadeDurationSec?: number | null;
     playBestSection?: boolean;
+    avoidTuneEnabled?: boolean;
+    avoidStartingEnabled?: boolean;
   }): Promise<Array<Partial<Song> & { id: string }>> {
     const { data } = await api.post<{ tracks: Array<Partial<Song> & { id: string }> }>(
       "/ai-dj/analyze-batch",
       payload,
+      { timeout: 12000 }
+    );
+    return data.tracks || [];
+  },
+
+  async recalculateDjRanges(payload: {
+    tracks: Array<Partial<Song>>;
+    mode: string;
+    phase?: string;
+    transitionPreset?: TransitionPreset;
+    transitionIntensity?: TransitionIntensity;
+    crossfadeDurationSec?: number | null;
+    avoidTuneEnabled: boolean;
+    avoidStartingEnabled: boolean;
+    manualOverrideIds?: string[];
+  }): Promise<Array<Partial<Song> & { id: string }>> {
+    const { data } = await api.post<{ tracks: Array<Partial<Song> & { id: string }> }>(
+      "/ai-dj/recalculate-ranges",
+      payload,
       { timeout: 10000 }
     );
     return data.tracks || [];
+  },
+
+  async preanalyzeDjQueue(
+    tracks: Array<Partial<Song>>
+  ): Promise<{ queuedCount: number; statuses: Record<string, string> }> {
+    const { data } = await api.post<{ queuedCount: number; statuses: Record<string, string> }>(
+      "/ai-dj/preanalyze",
+      { tracks },
+      { timeout: 6000 }
+    );
+    return data;
+  },
+
+  async computeDjTransitionPlan(payload: {
+    fromTrack?: Partial<Song> | null;
+    toTrack: Partial<Song>;
+    mode?: string;
+    phase?: string;
+    transitionIntensity?: TransitionIntensity;
+    crossfadeDurationSec?: number | null;
+    autoRangeEnabled?: boolean;
+    avoidTuneEnabled?: boolean;
+    avoidStartingEnabled?: boolean;
+    manualOverrideFrom?: { startSec: number; endSec: number } | null;
+    manualOverrideTo?: { startSec: number; endSec: number } | null;
+  }): Promise<{
+    decision: TrackAnalysisResult["window"];
+    transitionPlan?: DjTransitionPlan;
+  }> {
+    const { data } = await api.post<{
+      decision: TrackAnalysisResult["window"];
+      transitionPlan?: DjTransitionPlan;
+    }>("/ai-dj/transition-plan", payload, { timeout: 10000 });
+    return data;
   },
 
   async saveTrackAudioAnalysis(payload: SaveTrackMeasurementPayload): Promise<void> {

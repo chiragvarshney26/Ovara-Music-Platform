@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   ChevronDown,
@@ -22,7 +22,6 @@ import { useAudioPlayer, useAudioProgress } from "../../context/AudioPlayerConte
 import { useAuth } from "../../context/AuthContext";
 import { useLibrary } from "../../context/LibraryContext";
 import { useToast } from "../../context/ToastContext";
-import { useShakeToClose } from "../../hooks/useShakeToClose";
 import { extractAmbientPalette, type AmbientPalette } from "../../utils/colorExtract";
 import { triggerHaptic } from "../../utils/haptics";
 import { getOptimizedArtworkSources } from "../../utils/imageOptimizer";
@@ -185,19 +184,8 @@ export function FullScreenPlayer() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isFullScreenOpen, isLyricsExpanded, menuOpen, setFullScreenOpen]);
 
-  const handleShakeDismiss = useCallback(() => {
-    setMenuOpen(false);
-    setIsLyricsExpanded(false);
-    triggerHaptic("light");
-    setFullScreenOpen(false);
-  }, [setFullScreenOpen]);
-
-  useShakeToClose({
-    enabled: Boolean(settings.shakeToClose),
-    isPlayerOpen: isFullScreenOpen && Boolean(currentTrack),
-    sensitivity: settings.shakeSensitivity || "balanced",
-    onShakeClose: handleShakeDismiss,
-  });
+  // Shake-to-Quit is handled globally in AppShell so it terminates playback across
+  // the full-screen player, mini-player, and live DJ console without duplicate listeners.
 
   const handleShareTrack = async () => {
     if (!currentTrack) return;

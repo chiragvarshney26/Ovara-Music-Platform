@@ -35,7 +35,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   crossfadeSeconds: 2,
   autoplaySimilar: true,
   normalizeVolume: true,
-  shakeToClose: false,
+  shakeToClose: true,
   shakeSensitivity: "balanced",
   apiBaseUrl: getApiBaseUrl(),
 };
@@ -210,7 +210,7 @@ function loadStoredSettings(): AppSettings {
     if (!raw) return { ...DEFAULT_SETTINGS, apiBaseUrl: getApiBaseUrl() };
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     const theme: "dark" | "light" = parsed.theme === "light" ? "light" : "dark";
-    const shakeToClose = typeof parsed.shakeToClose === "boolean" ? parsed.shakeToClose : false;
+    const shakeToClose = typeof parsed.shakeToClose === "boolean" ? parsed.shakeToClose : true;
     const shakeSensitivity =
       parsed.shakeSensitivity === "gentle" ||
       parsed.shakeSensitivity === "balanced" ||

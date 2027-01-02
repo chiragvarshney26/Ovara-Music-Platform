@@ -1,11 +1,13 @@
-import { lazy, Suspense, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { ToastProvider } from "./context/ToastContext";
+import { ToastProvider, useToast } from "./context/ToastContext";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { LibraryProvider } from "./context/LibraryContext";
-import { AudioPlayerProvider } from "./context/AudioPlayerContext";
+import { AudioPlayerProvider, useAudioPlayer } from "./context/AudioPlayerContext";
 import { useKeyboardControls } from "./hooks/useKeyboardControls";
+import { useShakeToClose } from "./hooks/useShakeToClose";
+import { triggerHaptic } from "./utils/haptics";
 import { OvaraLoader } from "./components/common/OvaraLogo";
 
 import { DesktopSidebar } from "./components/navigation/DesktopSidebar";
@@ -125,11 +127,29 @@ function ProtectedRoute({ children }: { children: ReactNode }) {
 
 function AppShell() {
   useKeyboardControls();
+  const { currentTrack, isPlaying, isBuffering, endPlaybackSession } = useAudioPlayer();
+  const { settings } = useAuth();
+  const { showToast } = useToast();
   const location = useLocation();
   const prefersReducedMotion = useReducedMotion();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [contactModalOpen, setContactModalOpen] = useState(false);
+
+  const handleShakeToQuit = useCallback(() => {
+    triggerHaptic("light");
+    endPlaybackSession();
+    showToast("Playback ended", "default");
+  }, [endPlaybackSession, showToast]);
+
+  // Listen strictly while a song is actively playing or buffering (expanded player, mini-player, or DJ console).
+  // Does nothing when idle, paused, or no song is loaded, and terminates playback completely on shake.
+  useShakeToClose({
+    enabled: Boolean(settings.shakeToClose),
+    isPlayerOpen: Boolean(currentTrack && (isPlaying || isBuffering)),
+    sensitivity: settings.shakeSensitivity || "balanced",
+    onShakeClose: handleShakeToQuit,
+  });
 
   const isAuthRoute =
     location.pathname === "/login" ||
@@ -189,7 +209,11 @@ function AppShell() {
       <div className="flex-1 min-w-0 flex flex-col">
         <MobileHeader onOpenDrawer={() => setMobileDrawerOpen(true)} />
 
-        <main className="flex-1 min-w-0 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 sm:pt-7 pb-[150px] lg:pb-[104px] overflow-x-clip">
+        <main
+          className={`flex-1 min-w-0 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 sm:pt-7 overflow-x-clip ${
+            currentTrack ? "pb-[150px] lg:pb-[104px]" : "pb-[88px] lg:pb-10"
+          }`}
+        >
           <ErrorBoundary>
             <AnimatePresence mode="wait">
               <motion.div

@@ -91,12 +91,20 @@ import {
 import {
   generateDjSessionPlan,
   getDjArtistsDirectory,
+  recalculateDjQueueRanges,
 } from "./server/services/djSessionEngine.ts";
 import {
   analyzeBatchForDjQueue,
   analyzeTrackStructure,
   saveClientAudioMeasurements,
 } from "./server/services/songStructureAnalyzer.ts";
+import {
+  buildFastMetadataDjAnalysis,
+  getAnalysisStatusMap,
+  preAnalyzeQueueBackground,
+} from "./server/services/dj/DJAnalysisCache.ts";
+import { computeDjTrackDecision } from "./server/services/dj/DJDecisionEngine.ts";
+import type { ManualRangeOverride, TransitionIntensity } from "./server/services/dj/types.ts";
 import {
   selectOptimalSectionWindow,
   type TransitionPreset,
@@ -1252,7 +1260,7 @@ function createApiRouter(): Router {
       };
 
       const homeMoodHit =
-        provider === "all" && !fullOnly ? queryHomeMoodCategory(rawCat, page, limit, sort) : null;
+        provider === "all" ? queryHomeMoodCategory(rawCat, page, limit, sort, { fullOnly }) : null;
       if (homeMoodHit && homeMoodHit.songs.length > 0) {
         res.json({
           category: rawCat,
@@ -1937,7 +1945,24 @@ function createApiRouter(): Router {
       const rawPreset = String(req.body?.transitionPreset || "normal").toLowerCase();
       const transitionPreset: TransitionPreset =
         rawPreset === "short" || rawPreset === "extended" ? rawPreset : "normal";
+      const rawIntensity = String(req.body?.transitionIntensity || "").toLowerCase();
+      const transitionIntensity: TransitionIntensity | undefined =
+        rawIntensity === "smooth" || rawIntensity === "balanced" || rawIntensity === "energetic"
+          ? (rawIntensity as TransitionIntensity)
+          : undefined;
+      const crossfadeDurationSec =
+        typeof req.body?.crossfadeDurationSec === "number" && Number.isFinite(req.body.crossfadeDurationSec)
+          ? Math.max(2, Math.min(12, req.body.crossfadeDurationSec))
+          : null;
       const playBestSection = req.body?.playBestSection !== false;
+      const avoidTuneEnabled =
+        typeof req.body?.avoidTuneEnabled === "boolean"
+          ? req.body.avoidTuneEnabled
+          : playBestSection;
+      const avoidStartingEnabled =
+        typeof req.body?.avoidStartingEnabled === "boolean"
+          ? req.body.avoidStartingEnabled
+          : playBestSection;
       const trackCount = Math.min(Math.max(1, Number(req.body?.trackCount) || 12), 24);
       const mood = String(req.body?.mood || "").slice(0, 300);
       const currentTrack = req.body?.currentTrack as Partial<SongDTO> | undefined;
@@ -1960,7 +1985,11 @@ function createApiRouter(): Router {
         selectedArtists,
         strictArtistsOnly,
         transitionPreset,
-        playBestSection,
+        transitionIntensity,
+        crossfadeDurationSec,
+        playBestSection: avoidTuneEnabled || avoidStartingEnabled,
+        avoidTuneEnabled,
+        avoidStartingEnabled,
         currentTrack,
         excludeIds,
         excludeTitles,
@@ -2012,6 +2041,9 @@ function createApiRouter(): Router {
               language: bodySong.language || "Hindi",
               releaseYear: bodySong.releaseYear,
               audioUrl: String(bodySong.audioUrl || ""),
+              playbackSource: bodySong.playbackSource,
+              playbackType: bodySong.playbackType,
+              provider: bodySong.provider || "youtube",
               bpm: bodySong.bpm,
             } as SongDTO)
           : null;
@@ -2026,9 +2058,30 @@ function createApiRouter(): Router {
       const rawPreset = String(req.body?.transitionPreset || "normal").toLowerCase();
       const transitionPreset: TransitionPreset =
         rawPreset === "short" || rawPreset === "extended" ? rawPreset : "normal";
+      const rawIntensity = String(req.body?.transitionIntensity || "").toLowerCase();
+      const transitionIntensity: TransitionIntensity | undefined =
+        rawIntensity === "smooth" || rawIntensity === "balanced" || rawIntensity === "energetic"
+          ? (rawIntensity as TransitionIntensity)
+          : undefined;
+      const crossfadeDurationSec =
+        typeof req.body?.crossfadeDurationSec === "number" && Number.isFinite(req.body.crossfadeDurationSec)
+          ? Math.max(2, Math.min(12, req.body.crossfadeDurationSec))
+          : null;
       const playBestSection = req.body?.playBestSection !== false;
+      const avoidTuneEnabled =
+        typeof req.body?.avoidTuneEnabled === "boolean"
+          ? req.body.avoidTuneEnabled
+          : playBestSection;
+      const avoidStartingEnabled =
+        typeof req.body?.avoidStartingEnabled === "boolean"
+          ? req.body.avoidStartingEnabled
+          : playBestSection;
+      const allowAudioDecode = req.body?.allowAudioDecode !== false;
 
-      const analysis = await analyzeTrackStructure(song, { fetchLyrics: true });
+      const analysis = await analyzeTrackStructure(song, {
+        fetchLyrics: true,
+        allowAudioDecode,
+      });
       const window = selectOptimalSectionWindow({
         song,
         analysis,
@@ -2037,7 +2090,11 @@ function createApiRouter(): Router {
         trackIndex: 0,
         totalTracks: 1,
         transitionPreset,
-        playBestSection,
+        transitionIntensity,
+        manualCrossfadeSec: crossfadeDurationSec,
+        playBestSection: avoidTuneEnabled || avoidStartingEnabled,
+        avoidTuneEnabled,
+        avoidStartingEnabled,
       });
 
       res.json({
@@ -2069,7 +2126,24 @@ function createApiRouter(): Router {
       const rawPreset = String(req.body?.transitionPreset || "normal").toLowerCase();
       const transitionPreset: TransitionPreset =
         rawPreset === "short" || rawPreset === "extended" ? rawPreset : "normal";
+      const rawIntensity = String(req.body?.transitionIntensity || "").toLowerCase();
+      const transitionIntensity: TransitionIntensity | undefined =
+        rawIntensity === "smooth" || rawIntensity === "balanced" || rawIntensity === "energetic"
+          ? (rawIntensity as TransitionIntensity)
+          : undefined;
+      const crossfadeDurationSec =
+        typeof req.body?.crossfadeDurationSec === "number" && Number.isFinite(req.body.crossfadeDurationSec)
+          ? Math.max(2, Math.min(12, req.body.crossfadeDurationSec))
+          : null;
       const playBestSection = req.body?.playBestSection !== false;
+      const avoidTuneEnabled =
+        typeof req.body?.avoidTuneEnabled === "boolean"
+          ? req.body.avoidTuneEnabled
+          : playBestSection;
+      const avoidStartingEnabled =
+        typeof req.body?.avoidStartingEnabled === "boolean"
+          ? req.body.avoidStartingEnabled
+          : playBestSection;
 
       const resolvedSongs: SongDTO[] = rawTracks
         .map((bodySong) => {
@@ -2093,6 +2167,9 @@ function createApiRouter(): Router {
             language: bodySong.language || "Hindi",
             releaseYear: bodySong.releaseYear,
             audioUrl: String(bodySong.audioUrl || ""),
+            playbackSource: bodySong.playbackSource,
+            playbackType: bodySong.playbackType,
+            provider: bodySong.provider || "youtube",
             bpm: bodySong.bpm,
           } as SongDTO;
         })
@@ -2107,11 +2184,12 @@ function createApiRouter(): Router {
         concurrency: 4,
         timeBudgetMs: 2400,
         maxLiveLookups: 8,
-        backgroundWarmRemaining: false,
+        backgroundWarmRemaining: true,
+        allowAudioDecode: true,
       });
 
       const enriched: Array<Record<string, unknown>> = [];
-      let prevSong: SongDTO | null = null;
+      let prevEnrichedSong: SongDTO | null = null;
       let prevAnalysis: ReturnType<typeof analysisMap.get> = undefined;
 
       for (let i = 0; i < resolvedSongs.length; i += 1) {
@@ -2121,25 +2199,45 @@ function createApiRouter(): Router {
         const win = selectOptimalSectionWindow({
           song,
           analysis,
-          prevSong,
+          prevSong: prevEnrichedSong,
           prevAnalysis: prevAnalysis || null,
           mode,
           phaseLabel: phase,
           trackIndex: i,
           totalTracks: resolvedSongs.length,
           transitionPreset,
-          playBestSection,
+          transitionIntensity,
+          manualCrossfadeSec: crossfadeDurationSec,
+          playBestSection: avoidTuneEnabled || avoidStartingEnabled,
+          avoidTuneEnabled,
+          avoidStartingEnabled,
         });
-        prevSong = song;
+
+        const nextSongObj: SongDTO = {
+          ...song,
+          selectedStartSec: win.selectedStartSec,
+          selectedEndSec: win.selectedEndSec,
+          activeSectionLabel: win.activeSectionLabel,
+          activeSectionType: win.activeSectionType,
+          avoidSegments: win.avoidSegments,
+        };
+        prevEnrichedSong = nextSongObj;
         prevAnalysis = analysis;
 
         enriched.push({
           id: song.id,
+          bpm: analysis.bpm ?? undefined,
           estimatedTempoBpm: analysis.estimatedTempoBpm ?? song.bpm,
           bpmSource: analysis.bpmSource,
+          bpmConfidence: analysis.bpmConfidence,
+          tempoStability: analysis.tempoStability,
+          musicalKey: analysis.musicalKey ?? undefined,
           camelotKey: analysis.camelotKey ?? undefined,
           energyScore: analysis.energyScore,
           danceabilityScore: analysis.danceabilityScore,
+          dynamicRangeScore: analysis.dynamicRangeScore,
+          percussionProfile: analysis.percussionProfile,
+          isLiveRecording: analysis.isLiveRecording,
           styleCluster: analysis.styleCluster,
           sections: analysis.sections,
           verifiedStructure: analysis.confidence !== "estimated_unverified",
@@ -2150,9 +2248,20 @@ function createApiRouter(): Router {
           activeSectionLabel: win.activeSectionLabel,
           activeSectionType: win.activeSectionType,
           activeSectionConfidence: win.activeSectionConfidence,
+          activeSectionConfidenceScore: win.activeSectionConfidenceScore,
+          overallConfidenceScore: analysis.overallConfidenceScore,
+          analysisStatus: analysis.analysisStatus,
+          analysisProvenance: analysis.analysisProvenance,
+          waveformPeaks: analysis.waveformPeaks,
+          vocalActivityCurve: analysis.vocalActivityCurve,
+          beatGridSec: analysis.beatGridSec,
+          phraseBoundariesSec: analysis.phraseBoundariesSec,
           transitionType: win.transitionType,
           transitionDurationSec: win.transitionDurationSec,
+          transitionPlan: win.transitionPlan,
+          avoidSegments: win.avoidSegments,
           transitionNote: win.transitionNote,
+          aiReason: win.aiReason,
         });
       }
 
@@ -2160,6 +2269,279 @@ function createApiRouter(): Router {
     } catch (err) {
       res.status(500).json({
         error: safeErrorMessage(err, "Failed to analyze DJ batch tracks."),
+      });
+    }
+  });
+
+  router.post("/ai-dj/recalculate-ranges", aiLimiter, async (req: Request, res: Response) => {
+    try {
+      const rawTracks = Array.isArray(req.body?.tracks)
+        ? (req.body.tracks as Array<Partial<SongDTO>>).slice(0, 24)
+        : [];
+      if (rawTracks.length === 0) {
+        res.json({ tracks: [] });
+        return;
+      }
+
+      const mode = String(req.body?.mode || "Party").slice(0, 40);
+      const phase = String(req.body?.phase || mode).slice(0, 80);
+      const rawPreset = String(req.body?.transitionPreset || "normal").toLowerCase();
+      const transitionPreset: TransitionPreset =
+        rawPreset === "short" || rawPreset === "extended" ? rawPreset : "normal";
+      const rawIntensity = String(req.body?.transitionIntensity || "").toLowerCase();
+      const transitionIntensity: TransitionIntensity | undefined =
+        rawIntensity === "smooth" || rawIntensity === "balanced" || rawIntensity === "energetic"
+          ? (rawIntensity as TransitionIntensity)
+          : undefined;
+      const crossfadeDurationSec =
+        typeof req.body?.crossfadeDurationSec === "number" && Number.isFinite(req.body.crossfadeDurationSec)
+          ? Math.max(2, Math.min(12, req.body.crossfadeDurationSec))
+          : null;
+      const avoidTuneEnabled = Boolean(req.body?.avoidTuneEnabled);
+      const avoidStartingEnabled = Boolean(req.body?.avoidStartingEnabled);
+      const manualOverrideIds = clampStringList(req.body?.manualOverrideIds, 24, 128);
+
+      const resolvedSongs: SongDTO[] = rawTracks
+        .map((bodySong) => {
+          const trackId = String(bodySong?.id || "").trim().slice(0, 128);
+          if (!trackId) return null;
+          const catalogSong = getCatalogSongById(trackId) || getBhaktiSongById(trackId);
+          if (catalogSong) {
+            return {
+              ...catalogSong,
+              selectedStartSec:
+                typeof bodySong.selectedStartSec === "number"
+                  ? bodySong.selectedStartSec
+                  : catalogSong.selectedStartSec,
+              selectedEndSec:
+                typeof bodySong.selectedEndSec === "number"
+                  ? bodySong.selectedEndSec
+                  : catalogSong.selectedEndSec,
+              djPhase: bodySong.djPhase || catalogSong.djPhase,
+            };
+          }
+          if (!bodySong?.title) return null;
+          return {
+            id: trackId,
+            title: String(bodySong.title).slice(0, 200),
+            artist: String(bodySong.artist || bodySong.singer || "Unknown Artist").slice(0, 200),
+            singer: bodySong.singer,
+            artists: bodySong.artists,
+            album: String(bodySong.album || "Single").slice(0, 200),
+            coverUrl: String(bodySong.coverUrl || ""),
+            durationMs: Number(bodySong.durationMs || (bodySong.duration || 210) * 1000),
+            duration: Number(bodySong.duration || 210),
+            genre: String(bodySong.genre || "Bollywood"),
+            language: bodySong.language || "Hindi",
+            releaseYear: bodySong.releaseYear,
+            audioUrl: String(bodySong.audioUrl || ""),
+            playbackSource: bodySong.playbackSource,
+            playbackType: bodySong.playbackType,
+            provider: bodySong.provider || "youtube",
+            bpm: bodySong.bpm,
+            selectedStartSec: bodySong.selectedStartSec,
+            selectedEndSec: bodySong.selectedEndSec,
+            djPhase: bodySong.djPhase,
+          } as SongDTO;
+        })
+        .filter((s): s is SongDTO => Boolean(s));
+
+      if (resolvedSongs.length === 0) {
+        res.json({ tracks: [] });
+        return;
+      }
+
+      const updates = await recalculateDjQueueRanges({
+        tracks: resolvedSongs,
+        mode,
+        phase,
+        transitionPreset,
+        transitionIntensity,
+        crossfadeDurationSec,
+        avoidTuneEnabled,
+        avoidStartingEnabled,
+        manualOverrideIds,
+      });
+
+      res.json({
+        avoidTuneEnabled,
+        avoidStartingEnabled,
+        tracks: updates,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: safeErrorMessage(err, "Failed to recalculate AI DJ playback ranges."),
+      });
+    }
+  });
+
+  router.post("/ai-dj/preanalyze", aiLimiter, (req: Request, res: Response) => {
+    try {
+      const rawTracks = Array.isArray(req.body?.tracks)
+        ? (req.body.tracks as Array<Partial<SongDTO>>).slice(0, 24)
+        : [];
+      const resolvedSongs: SongDTO[] = rawTracks
+        .map((bodySong) => {
+          const trackId = String(bodySong?.id || "").trim();
+          if (!trackId) return null;
+          const catalogSong = getCatalogSongById(trackId) || getBhaktiSongById(trackId);
+          if (catalogSong) return catalogSong;
+          if (!bodySong?.title) return null;
+          return {
+            id: trackId,
+            title: String(bodySong.title),
+            artist: String(bodySong.artist || bodySong.singer || "Unknown Artist"),
+            singer: bodySong.singer,
+            duration: Number(bodySong.duration || 210),
+            durationMs: Number(bodySong.durationMs || (bodySong.duration || 210) * 1000),
+            genre: String(bodySong.genre || "Bollywood"),
+            album: String(bodySong.album || "Single"),
+            coverUrl: String(bodySong.coverUrl || ""),
+            audioUrl: String(bodySong.audioUrl || ""),
+            playbackSource: bodySong.playbackSource,
+            playbackType: bodySong.playbackType,
+            provider: bodySong.provider || "youtube",
+          } as SongDTO;
+        })
+        .filter((s): s is SongDTO => Boolean(s));
+
+      if (resolvedSongs.length > 0) {
+        preAnalyzeQueueBackground(resolvedSongs, { allowAudioDecode: true });
+      }
+      const statuses = getAnalysisStatusMap(resolvedSongs.map((s) => s.id));
+      res.json({
+        queuedCount: resolvedSongs.length,
+        statuses,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: safeErrorMessage(err, "Failed to queue background DJ pre-analysis."),
+      });
+    }
+  });
+
+  router.post("/ai-dj/transition-plan", aiLimiter, async (req: Request, res: Response) => {
+    try {
+      const resolveSongInput = (raw: Partial<SongDTO> | undefined): SongDTO | null => {
+        if (!raw?.id) return null;
+        const tid = String(raw.id).trim();
+        const cat = getCatalogSongById(tid) || getBhaktiSongById(tid);
+        if (cat) return { ...cat, ...raw, id: cat.id };
+        if (!raw.title) return null;
+        return {
+          id: tid,
+          title: String(raw.title),
+          artist: String(raw.artist || raw.singer || "Unknown Artist"),
+          singer: raw.singer,
+          duration: Number(raw.duration || 210),
+          durationMs: Number(raw.durationMs || (raw.duration || 210) * 1000),
+          genre: String(raw.genre || "Bollywood"),
+          album: String(raw.album || "Single"),
+          coverUrl: String(raw.coverUrl || ""),
+          audioUrl: String(raw.audioUrl || ""),
+          playbackSource: raw.playbackSource,
+          playbackType: raw.playbackType,
+          provider: raw.provider || "youtube",
+        } as SongDTO;
+      };
+
+      const toSong = resolveSongInput(req.body?.toTrack as Partial<SongDTO> | undefined);
+      if (!toSong) {
+        res.status(400).json({ error: "Valid toTrack is required." });
+        return;
+      }
+      const fromSong = resolveSongInput(req.body?.fromTrack as Partial<SongDTO> | undefined);
+
+      const mode = String(req.body?.mode || "Party");
+      const phase = String(req.body?.phase || mode);
+      const rawIntensity = String(req.body?.transitionIntensity || "").toLowerCase();
+      const transitionIntensity: TransitionIntensity | undefined =
+        rawIntensity === "smooth" || rawIntensity === "balanced" || rawIntensity === "energetic"
+          ? (rawIntensity as TransitionIntensity)
+          : undefined;
+      const crossfadeDurationSec =
+        typeof req.body?.crossfadeDurationSec === "number" && Number.isFinite(req.body.crossfadeDurationSec)
+          ? Math.max(2, Math.min(12, req.body.crossfadeDurationSec))
+          : null;
+      const autoRangeEnabled = req.body?.autoRangeEnabled !== false;
+      const avoidTuneEnabled =
+        typeof req.body?.avoidTuneEnabled === "boolean"
+          ? req.body.avoidTuneEnabled
+          : autoRangeEnabled;
+      const avoidStartingEnabled =
+        typeof req.body?.avoidStartingEnabled === "boolean"
+          ? req.body.avoidStartingEnabled
+          : autoRangeEnabled;
+
+      const toManual = req.body?.manualOverrideTo as ManualRangeOverride | undefined;
+      const fromManual = req.body?.manualOverrideFrom as ManualRangeOverride | undefined;
+
+      const [toAnalysis, fromAnalysis] = await Promise.all([
+        analyzeTrackStructure(toSong, { fetchLyrics: true, allowAudioDecode: true }),
+        fromSong
+          ? analyzeTrackStructure(fromSong, { fetchLyrics: true, allowAudioDecode: true })
+          : Promise.resolve(null),
+      ]);
+
+      let prevDecisionRange = undefined;
+      if (fromSong && fromAnalysis) {
+        const fromDecision = computeDjTrackDecision({
+          song: fromSong,
+          analysis: fromAnalysis,
+          mode,
+          phaseLabel: phase,
+          trackIndex: 0,
+          autoRangeEnabled: avoidTuneEnabled || avoidStartingEnabled,
+          avoidTuneEnabled,
+          avoidStartingEnabled,
+          transitionIntensity,
+          manualCrossfadeSec: crossfadeDurationSec,
+          manualOverride:
+            fromManual && Number.isFinite(fromManual.startSec) && Number.isFinite(fromManual.endSec)
+              ? fromManual
+              : fromSong.selectedStartSec !== undefined && fromSong.selectedEndSec !== undefined
+                ? { startSec: fromSong.selectedStartSec, endSec: fromSong.selectedEndSec }
+                : null,
+        });
+        prevDecisionRange = fromDecision.range;
+      }
+
+      const toDecision = computeDjTrackDecision({
+        song: toSong,
+        analysis: toAnalysis || buildFastMetadataDjAnalysis(toSong),
+        prevSong: fromSong,
+        prevAnalysis: fromAnalysis,
+        prevRange: prevDecisionRange,
+        mode,
+        phaseLabel: phase,
+        trackIndex: fromSong ? 1 : 0,
+        autoRangeEnabled: avoidTuneEnabled || avoidStartingEnabled,
+        avoidTuneEnabled,
+        avoidStartingEnabled,
+        transitionIntensity,
+        manualCrossfadeSec: crossfadeDurationSec,
+        manualOverride: toManual ?? null,
+      });
+
+      res.json({
+        decision: toDecision.decision,
+        transitionPlan: toDecision.decision.transitionPlan,
+        toAnalysis: {
+          trackId: toAnalysis.trackId,
+          bpm: toAnalysis.bpm,
+          estimatedTempoBpm: toAnalysis.estimatedTempoBpm,
+          musicalKey: toAnalysis.musicalKey,
+          camelotKey: toAnalysis.camelotKey,
+          energyScore: toAnalysis.energyScore,
+          overallConfidenceScore: toAnalysis.overallConfidenceScore,
+          analysisStatus: toAnalysis.analysisStatus,
+          analysisProvenance: toAnalysis.analysisProvenance,
+          sections: toAnalysis.sections,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: safeErrorMessage(err, "Failed to compute AI DJ transition plan."),
       });
     }
   });
@@ -2179,62 +2561,75 @@ function createApiRouter(): Router {
         const catalogSong = getCatalogSongById(trackId) || getBhaktiSongById(trackId);
         const title = String(req.body?.title || catalogSong?.title || "Unknown Title").slice(0, 200);
         const artist = String(req.body?.artist || catalogSong?.artist || "Unknown Artist").slice(0, 200);
-      const durationSec =
-        typeof req.body?.durationSec === "number" && Number.isFinite(req.body.durationSec)
-          ? Math.max(20, Math.round(req.body.durationSec))
-          : Math.max(20, Math.round(catalogSong?.duration || 210));
+        const durationSec =
+          typeof req.body?.durationSec === "number" && Number.isFinite(req.body.durationSec)
+            ? Math.max(20, Math.round(req.body.durationSec))
+            : Math.max(20, Math.round(catalogSong?.duration || 210));
 
-      const measuredBpm =
-        typeof req.body?.measuredBpm === "number" &&
-        Number.isFinite(req.body.measuredBpm) &&
-        req.body.measuredBpm >= 45 &&
-        req.body.measuredBpm <= 210
-          ? Math.round(req.body.measuredBpm)
+        const measuredBpm =
+          typeof req.body?.measuredBpm === "number" &&
+          Number.isFinite(req.body.measuredBpm) &&
+          req.body.measuredBpm >= 45 &&
+          req.body.measuredBpm <= 210
+            ? Math.round(req.body.measuredBpm)
+            : undefined;
+        const rawEnergy =
+          typeof req.body?.energyScore === "number" && Number.isFinite(req.body.energyScore)
+            ? Number(req.body.energyScore)
+            : undefined;
+        const energyScore =
+          rawEnergy !== undefined
+            ? Math.max(5, Math.min(100, rawEnergy <= 1 ? Math.round(rawEnergy * 100) : Math.round(rawEnergy)))
+            : undefined;
+        const rawDance =
+          typeof req.body?.danceabilityScore === "number" && Number.isFinite(req.body.danceabilityScore)
+            ? Number(req.body.danceabilityScore)
+            : undefined;
+        const danceabilityScore =
+          rawDance !== undefined
+            ? Math.max(5, Math.min(100, rawDance <= 1 ? Math.round(rawDance * 100) : Math.round(rawDance)))
+            : undefined;
+        const bestHookStartSec =
+          typeof req.body?.peakStartSec === "number" && Number.isFinite(req.body.peakStartSec)
+            ? Math.max(0, Math.round(req.body.peakStartSec))
+            : undefined;
+        const bestHookEndSec =
+          typeof req.body?.peakEndSec === "number" && Number.isFinite(req.body.peakEndSec)
+            ? Math.max(0, Math.round(req.body.peakEndSec))
+            : undefined;
+        const waveformPeaks = Array.isArray(req.body?.waveformPeaks)
+          ? (req.body.waveformPeaks as number[]).filter((v) => typeof v === "number" && Number.isFinite(v)).slice(0, 96)
           : undefined;
-      const rawEnergy =
-        typeof req.body?.energyScore === "number" && Number.isFinite(req.body.energyScore)
-          ? Number(req.body.energyScore)
+        const vocalActivityCurve = Array.isArray(req.body?.vocalActivityCurve)
+          ? (req.body.vocalActivityCurve as number[]).filter((v) => typeof v === "number" && Number.isFinite(v)).slice(0, 96)
           : undefined;
-      const energyScore =
-        rawEnergy !== undefined
-          ? Math.max(5, Math.min(100, rawEnergy <= 1 ? Math.round(rawEnergy * 100) : Math.round(rawEnergy)))
-          : undefined;
-      const rawDance =
-        typeof req.body?.danceabilityScore === "number" && Number.isFinite(req.body.danceabilityScore)
-          ? Number(req.body.danceabilityScore)
-          : undefined;
-      const danceabilityScore =
-        rawDance !== undefined
-          ? Math.max(5, Math.min(100, rawDance <= 1 ? Math.round(rawDance * 100) : Math.round(rawDance)))
-          : undefined;
-      const bestHookStartSec =
-        typeof req.body?.peakStartSec === "number" && Number.isFinite(req.body.peakStartSec)
-          ? Math.max(0, Math.round(req.body.peakStartSec))
-          : undefined;
-      const bestHookEndSec =
-        typeof req.body?.peakEndSec === "number" && Number.isFinite(req.body.peakEndSec)
-          ? Math.max(0, Math.round(req.body.peakEndSec))
+        const beatGridSec = Array.isArray(req.body?.beatGridSec)
+          ? (req.body.beatGridSec as number[]).filter((v) => typeof v === "number" && Number.isFinite(v)).slice(0, 120)
           : undefined;
 
-      const updated = await saveClientAudioMeasurements({
-        trackId,
-        title,
-        artist,
-        durationSec,
-        bpm: measuredBpm,
-        energyScore,
-        danceabilityScore,
-        bestHookStartSec,
-        bestHookEndSec,
-      });
+        const updated = await saveClientAudioMeasurements({
+          trackId,
+          title,
+          artist,
+          durationSec,
+          bpm: measuredBpm,
+          energyScore,
+          danceabilityScore,
+          bestHookStartSec,
+          bestHookEndSec,
+          waveformPeaks,
+          vocalActivityCurve,
+          beatGridSec,
+        });
 
-      res.json({ saved: Boolean(updated), analysis: updated });
-    } catch (err) {
-      res.status(500).json({
-        error: safeErrorMessage(err, "Failed to save track audio measurements."),
-      });
+        res.json({ saved: Boolean(updated), analysis: updated });
+      } catch (err) {
+        res.status(500).json({
+          error: safeErrorMessage(err, "Failed to save track audio measurements."),
+        });
+      }
     }
-  });
+  );
 
   // ---- OVARA BHAKTI – Dedicated Devotional Destination Endpoints ----
   router.get("/bhakti/overview", (_req: Request, res: Response) => {

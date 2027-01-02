@@ -46,6 +46,14 @@ CREATE TABLE IF NOT EXISTS songs (
   license_url TEXT,
   license_attribution TEXT,
   license_terms TEXT NOT NULL,
+  primary_mood VARCHAR(40),
+  mood_tags TEXT[] NOT NULL DEFAULT '{}',
+  bpm INTEGER,
+  energy_score INTEGER,
+  mood_confidence INTEGER,
+  preview_available BOOLEAN NOT NULL DEFAULT FALSE,
+  metadata_verification_status VARCHAR(24) NOT NULL DEFAULT 'unverified',
+  mood_classified_at TIMESTAMPTZ,
   search_vector TSVECTOR GENERATED ALWAYS AS (
     to_tsvector('english', coalesce(title, '') || ' ' || coalesce(artist, '') || ' ' || coalesce(album, '') || ' ' || coalesce(genre, '') || ' ' || coalesce(language, ''))
   ) STORED,
@@ -67,6 +75,8 @@ CREATE INDEX IF NOT EXISTS idx_songs_playback_source ON songs (playback_source);
 CREATE INDEX IF NOT EXISTS idx_songs_normalized_key ON songs (normalized_key);
 CREATE INDEX IF NOT EXISTS idx_songs_release_date ON songs (release_date DESC);
 CREATE INDEX IF NOT EXISTS idx_songs_singers ON songs USING GIN (singers);
+CREATE INDEX IF NOT EXISTS idx_songs_primary_mood ON songs (primary_mood);
+CREATE INDEX IF NOT EXISTS idx_songs_mood_tags ON songs USING GIN (mood_tags);
 CREATE INDEX IF NOT EXISTS idx_songs_search ON songs USING GIN (search_vector);
 
 CREATE TABLE IF NOT EXISTS playlists (

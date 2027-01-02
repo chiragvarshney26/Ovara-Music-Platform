@@ -10,22 +10,22 @@ import {
 } from "../utils/shakeDetector";
 
 export interface UseShakeToCloseOptions {
-  /** User setting toggle: Settings -> Playback -> Shake to Close Player */
+  /** User setting toggle: Settings -> Playback -> Shake to Quit Playback */
   enabled: boolean;
-  /** Motion detection must ONLY run while full-screen player is open */
+  /** Motion detection runs strictly while playback is active (or caller condition is true) */
   isPlayerOpen: boolean;
   /** Optional sensitivity preset ("gentle" | "balanced" | "firm") */
   sensitivity?: ShakeSensitivity;
   /** Optional explicit overrides for threshold / debounce / cooldown */
   configOverrides?: Partial<ShakeDetectorConfig>;
-  /** Dismiss callback that closes only the player UI */
+  /** Callback fired when a deliberate shake gesture is confirmed */
   onShakeClose: () => void;
 }
 
 /**
- * Attaches a leak-free `devicemotion` listener strictly while the full-screen
- * player is open AND Shake to Close Player is enabled. Never prompts for
- * permissions automatically and never interrupts audio playback.
+ * Attaches a leak-free passive `devicemotion` listener strictly while playback
+ * is active (full-screen player, mini-player, or live DJ console) and the
+ * setting is enabled. Never prompts for permissions outside a user gesture.
  */
 export function useShakeToClose({
   enabled,
@@ -49,8 +49,8 @@ export function useShakeToClose({
     if (typeof window === "undefined") return;
     if (!isDeviceMotionSupported() || !isSecureMotionContext()) return;
 
-    // On iOS Safari, respect denied status without prompting or spinning listeners.
-    if (requiresDeviceMotionPermission() && getSavedMotionPermission() === "denied") {
+    // On iOS Safari, wait until permission has been explicitly granted via user gesture.
+    if (requiresDeviceMotionPermission() && getSavedMotionPermission() !== "granted") {
       return;
     }
 

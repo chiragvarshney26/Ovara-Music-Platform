@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
-  Check,
   ListMusic,
   Lock,
   Maximize2,
@@ -12,17 +11,17 @@ import {
   Power,
   RefreshCw,
   Search,
-  SlidersHorizontal,
   Trash2,
   Unlock,
   X,
 } from "lucide-react";
 import type {
-  AutoMixProviderCapabilities,
   DjModeId,
   Song,
-  TransitionType,
+  TransitionIntensity,
 } from "../../types/music";
+import type { TransitionStage } from "../../services/dj/TransitionScheduler";
+import { resolveCoreMixWindow } from "../../services/dj/CoreMixWindowManager";
 import { Artwork } from "../common/Artwork";
 import { OvaraLogo } from "../common/OvaraLogo";
 import { formatTime } from "../../utils/format";
@@ -37,23 +36,24 @@ interface LiveDjConsoleProps {
   mode: DjModeId;
   retroDecade?: string;
   selectedArtists: string[];
-  strictArtistsOnly: boolean;
   tracks: Song[];
   currentTrack: Song | null;
   isPlaying: boolean;
   currentTime: number;
   duration: number;
-  isFullTrackOverride: boolean;
+  transitionIntensity: TransitionIntensity;
+  crossfadeMode: "auto" | "manual";
+  crossfadeSec: number;
+  transitionProgress: number;
+  transitionStage: TransitionStage;
   lockedTrackIds: Set<string>;
-  transitionCues: Record<string, number>;
-  agentMessage: string;
-  limitationNotice?: string;
   isRegenerating: boolean;
   isTransitionFading: boolean;
-  providerCapabilities: AutoMixProviderCapabilities;
+  onChangeTransitionIntensity: (intensity: TransitionIntensity) => void;
+  onChangeCrossfadeMode: (mode: "auto" | "manual") => void;
+  onChangeCrossfadeSec: (sec: number) => void;
   onTogglePlay: () => void;
   onSeek: (sec: number) => void;
-  onPlayFullTrack: () => void;
   onPlayTrackAtIndex: (index: number) => void;
   onSkipWithLearning: () => void;
   onPlayNextNow: () => void;
@@ -62,25 +62,24 @@ interface LiveDjConsoleProps {
   onToggleLock: (trackId: string) => void;
   onAddTrack: (song: Song, position?: "next" | "end") => void;
   onRegenerateUpcoming: () => void;
-  onUpdateTrackWindow: (
-    trackId: string,
-    startSec: number,
-    endSec: number,
-    sectionLabel?: string
-  ) => void;
   onOpenFullPlayer: () => void;
 }
 
 const WAVEFORM_BAR_COUNT = 76;
 
-const TRANSITION_LABELS: Record<TransitionType, string> = {
-  crossfade: "Crossfade",
-  beat_aligned: "Beat-Aligned",
-  phrase_aligned: "Phrase-Aligned",
-  outro_to_intro: "Outro to Intro",
-  hook_to_hook: "Hook-to-Hook",
-  energy_matched: "Energy-Matched",
-};
+function resampleWaveform(peaks: number[], targetCount: number): number[] {
+  if (!peaks.length) return [];
+  const out: number[] = [];
+  for (let i = 0; i < targetCount; i += 1) {
+    const pos = (i / Math.max(1, targetCount - 1)) * (peaks.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.min(peaks.length - 1, lo + 1);
+    const frac = pos - lo;
+    const val = peaks[lo] * (1 - frac) + peaks[hi] * frac;
+    out.push(Number(Math.max(0.1, Math.min(1, val)).toFixed(3)));
+  }
+  return out;
+}
 
 function generateDeterministicWaveform(seedText: string): number[] {
   let hash = 2166136261;
@@ -108,23 +107,24 @@ export function LiveDjConsole({
   mode,
   retroDecade,
   selectedArtists,
-  strictArtistsOnly: _strictArtistsOnly,
   tracks,
   currentTrack,
   isPlaying,
   currentTime,
   duration,
-  isFullTrackOverride,
+  transitionIntensity,
+  crossfadeMode,
+  crossfadeSec,
+  transitionProgress,
+  transitionStage,
   lockedTrackIds,
-  transitionCues,
-  agentMessage,
-  limitationNotice: _limitationNotice,
   isRegenerating,
   isTransitionFading,
-  providerCapabilities: _providerCapabilities,
+  onChangeTransitionIntensity,
+  onChangeCrossfadeMode,
+  onChangeCrossfadeSec,
   onTogglePlay,
   onSeek,
-  onPlayFullTrack,
   onPlayTrackAtIndex,
   onSkipWithLearning,
   onPlayNextNow,
@@ -133,10 +133,8 @@ export function LiveDjConsole({
   onToggleLock,
   onAddTrack,
   onRegenerateUpcoming,
-  onUpdateTrackWindow,
   onOpenFullPlayer,
 }: LiveDjConsoleProps) {
-  const [showRangeEditor, setShowRangeEditor] = useState(false);
   const [showQueuePanel, setShowQueuePanel] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
   const [addQuery, setAddQuery] = useState("");
@@ -159,45 +157,20 @@ export function LiveDjConsole({
   );
   const clampedTime = Math.max(0, Math.min(currentTime, effectiveDuration));
 
-  const startCueSec = useMemo(() => {
-    if (!deckASong || isFullTrackOverride) return 0;
-    const raw = deckASong.selectedStartSec ?? 0;
-    return Math.max(0, Math.min(effectiveDuration - 20, raw));
-  }, [deckASong, effectiveDuration, isFullTrackOverride]);
-
-  const defaultEndCue = useMemo(() => {
-    if (!deckASong) return Math.max(20, Math.round(effectiveDuration * 0.85));
-    if (isFullTrackOverride) return effectiveDuration;
-    const backendEnd =
-      deckASong.selectedEndSec ?? deckASong.recommendedTransitionSec;
-    if (backendEnd && backendEnd > startCueSec + 14 && backendEnd <= effectiveDuration) {
-      return backendEnd;
-    }
-    return Math.max(
-      startCueSec + 16,
-      Math.min(effectiveDuration - 4, Math.round(effectiveDuration * 0.85))
-    );
-  }, [deckASong, effectiveDuration, isFullTrackOverride, startCueSec]);
-
-  const endCueSec = deckASong
-    ? isFullTrackOverride
-      ? effectiveDuration
-      : Math.max(
-          startCueSec + 14,
-          Math.min(
-            effectiveDuration,
-            transitionCues[deckASong.id] ?? defaultEndCue
-          )
-        )
-    : defaultEndCue;
-
-  const waveformBars = useMemo(
-    () =>
-      generateDeterministicWaveform(
-        `${deckASong?.id || "ovara"}-${deckASong?.title || "mix"}`
-      ),
-    [deckASong?.id, deckASong?.title]
+  // Exact same Core Mix Window source of truth used by AudioPlayerContext playback engine
+  const coreWindow = useMemo(
+    () => resolveCoreMixWindow(deckASong, effectiveDuration),
+    [deckASong, effectiveDuration]
   );
+
+  const waveformBars = useMemo(() => {
+    if (deckASong?.waveformPeaks && deckASong.waveformPeaks.length >= 16) {
+      return resampleWaveform(deckASong.waveformPeaks, WAVEFORM_BAR_COUNT);
+    }
+    return generateDeterministicWaveform(
+      `${deckASong?.id || "ovara"}-${deckASong?.title || "mix"}`
+    );
+  }, [deckASong?.id, deckASong?.title, deckASong?.waveformPeaks]);
 
   // Search catalog / devotional tracks inside Add Song modal
   useEffect(() => {
@@ -241,14 +214,44 @@ export function LiveDjConsole({
 
   if (!open || !deckASong) return null;
 
-  const progressRatio = Math.max(0, Math.min(1, clampedTime / effectiveDuration));
-  const startRatio = Math.max(0, Math.min(0.92, startCueSec / effectiveDuration));
-  const endCueRatio = Math.max(
-    startRatio + 0.05,
-    Math.min(1, endCueSec / effectiveDuration)
+  const windowDuration = Math.max(1, coreWindow.effectiveDurationSec || effectiveDuration);
+  const progressRatio = Math.max(0, Math.min(1, clampedTime / windowDuration));
+  const coreStartRatio = Math.max(0, Math.min(1, coreWindow.startSec / windowDuration));
+  const coreEndRatio = Math.max(
+    coreStartRatio,
+    Math.min(1, coreWindow.endSec / windowDuration)
   );
+  const coreStartPct = coreStartRatio * 100;
+  const coreEndPct = coreEndRatio * 100;
+  const coreWidthPct = Math.max(0, coreEndPct - coreStartPct);
+  const labelsClose = coreWidthPct < 22;
+  const inLabelTransform = labelsClose
+    ? coreStartPct > 18
+      ? "translateX(-100%)"
+      : "translateX(0%)"
+    : coreStartPct < 10
+      ? "translateX(0%)"
+      : coreStartPct > 90
+        ? "translateX(-100%)"
+        : "translateX(-50%)";
+  const outLabelTransform = labelsClose
+    ? coreEndPct < 82
+      ? "translateX(0%)"
+      : "translateX(-100%)"
+    : coreEndPct > 90
+      ? "translateX(-100%)"
+      : coreEndPct < 10
+        ? "translateX(0%)"
+        : "translateX(-50%)";
   const languageTag = (deckASong.language || "Hindi").toUpperCase();
   const displayBpm = deckASong.estimatedTempoBpm || deckASong.bpm;
+  const displayEnergyPct =
+    typeof deckASong.energyScore === "number"
+      ? deckASong.energyScore <= 1
+        ? Math.round(deckASong.energyScore * 100)
+        : Math.round(deckASong.energyScore)
+      : null;
+
   const artistSummary =
     selectedArtists.length === 0
       ? "Auto Artists"
@@ -256,25 +259,13 @@ export function LiveDjConsole({
         ? selectedArtists[0]
         : `${selectedArtists[0]} +${selectedArtists.length - 1}`;
 
-  const rangeStartForSlider =
-    isFullTrackOverride ? deckASong.selectedStartSec ?? 0 : startCueSec;
-  const rangeEndForSlider = isFullTrackOverride
-    ? Math.max(
-        rangeStartForSlider + 14,
-        Math.min(
-          effectiveDuration,
-          transitionCues[deckASong.id] ??
-            deckASong.selectedEndSec ??
-            effectiveDuration - 4
-        )
-      )
-    : endCueSec;
+  const deckBBpm = deckBSong ? deckBSong.estimatedTempoBpm || deckBSong.bpm : undefined;
 
   return (
     <div
       className="fixed inset-0 z-50 bg-[#F5F5F5] dark:bg-[#080808] text-[#111111] dark:text-white flex flex-col overflow-y-auto"
       role="dialog"
-      aria-label="OVARA Live AI DJ Console"
+      aria-label="OVARA Live DJ Console"
     >
       {/* Subtle crimson top radial stage ambient */}
       <div
@@ -362,7 +353,7 @@ export function LiveDjConsole({
       <main className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8 flex flex-col justify-between gap-6">
         {/* DECK A (LIVE) + DECK B (QUEUING) SPLIT */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
-          {/* DECK A — LIVE */}
+          {/* DECK A — CURRENTLY PLAYING */}
           <section className="lg:col-span-7 space-y-5 min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2 font-bold tracking-[0.16em] uppercase">
@@ -371,28 +362,27 @@ export function LiveDjConsole({
                 <span className="text-[#FF1738]">
                   {isTransitionFading
                     ? "Mixing Out"
-                    : isPlaying
-                      ? "Live"
-                      : "Paused"}
+                    : transitionStage === "preparing"
+                      ? "Preparing Next"
+                      : isPlaying
+                        ? "Live"
+                        : "Paused"}
                 </span>
-                {isFullTrackOverride && (
-                  <>
-                    <span className="text-black/25 dark:text-white/30" aria-hidden="true">·</span>
-                    <span className="text-[#111111] dark:text-white">Full Track</span>
-                  </>
-                )}
               </div>
 
-              <div className="text-[#666666] dark:text-[#A1A1A1] tabular-nums">
-                Track {deckIndex + 1} of {tracks.length}
-                {typeof displayBpm === "number" && displayBpm > 0
-                  ? ` · ${displayBpm} BPM`
-                  : ""}
-                {deckASong.energyLabel
-                  ? ` · ${deckASong.energyLabel}`
-                  : typeof deckASong.energyScore === "number"
-                    ? ` · ${deckASong.energyScore}% Energy`
-                    : ""}
+              <div className="flex flex-wrap items-center gap-2 text-[#666666] dark:text-[#A1A1A1] tabular-nums">
+                <span>
+                  Track {deckIndex + 1} of {tracks.length}
+                </span>
+                {typeof displayBpm === "number" && displayBpm > 0 && (
+                  <span>· {displayBpm} BPM</span>
+                )}
+                {(deckASong.musicalKey || deckASong.camelotKey) && (
+                  <span>· {deckASong.musicalKey || deckASong.camelotKey}</span>
+                )}
+                {displayEnergyPct !== null && (
+                  <span>· {deckASong.energyLabel || `${displayEnergyPct}% Energy`}</span>
+                )}
               </div>
             </div>
 
@@ -403,88 +393,82 @@ export function LiveDjConsole({
                 alt={deckASong.title}
                 className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl border border-black/[0.08] dark:border-white/[0.1] shrink-0"
               />
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1 pt-0.5">
                 <h1 className="font-display text-3xl sm:text-5xl font-extrabold uppercase tracking-tight text-[#111111] dark:text-white leading-[1.02] line-clamp-2">
                   {deckASong.title}
                 </h1>
                 <p className="text-base sm:text-xl text-[#666666] dark:text-[#A1A1A1] font-medium mt-2 truncate">
                   {deckASong.singer || deckASong.artist}
                 </p>
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#666666] dark:text-[#A1A1A1] mt-1.5 tabular-nums">
-                  <span className="text-[#111111] dark:text-white/90 font-medium">
-                    {isFullTrackOverride
-                      ? "Full Track"
-                      : deckASong.activeSectionLabel || "Full Track"}
-                  </span>
-                </div>
               </div>
             </div>
 
-            {/* NAUX-Style Waveform with Aligned IN / OUT Markers */}
-            <div className="space-y-3 pt-1">
-              {/* Aligned IN / OUT Marker Callouts above Waveform */}
-              <div className="relative h-6 select-none text-xs font-extrabold tracking-wide tabular-nums">
-                {isFullTrackOverride ? (
-                  <div className="flex items-center justify-between text-[#FF1738]">
-                    <span>0:00</span>
-                    <span>{formatTime(effectiveDuration)}</span>
-                  </div>
-                ) : endCueRatio - startRatio < 0.26 ? (
-                  <span
-                    className="absolute top-0 text-[#FF1738] whitespace-nowrap"
-                    style={{ left: `${Math.max(0, Math.min(64, startRatio * 100))}%` }}
-                  >
-                    IN {formatTime(startCueSec)} · OUT {formatTime(endCueSec)}
-                  </span>
-                ) : (
-                  <>
-                    <span
-                      className="absolute top-0 text-[#FF1738] whitespace-nowrap"
-                      style={{ left: `${Math.max(0, Math.min(72, startRatio * 100))}%` }}
-                    >
-                      IN {formatTime(startCueSec)}
-                    </span>
-                    <span
-                      className="absolute top-0 text-[#FF1738] whitespace-nowrap"
-                      style={{ right: `${Math.max(0, Math.min(72, (1 - endCueRatio) * 100))}%` }}
-                    >
-                      OUT {formatTime(endCueSec)}
-                    </span>
-                  </>
-                )}
+            {/* Clean Interactive Waveform with Core Mix Range Visualization */}
+            <div className="space-y-2 pt-2">
+              <div className="relative h-5 w-full select-none">
+                <span
+                  className="absolute bottom-0 text-[11px] font-bold tracking-wide text-[#FF1738] tabular-nums whitespace-nowrap leading-none"
+                  style={{
+                    left: `${coreStartPct}%`,
+                    transform: inLabelTransform,
+                  }}
+                >
+                  IN {formatTime(coreWindow.startSec)}
+                </span>
+                <span
+                  className="absolute bottom-0 text-[11px] font-bold tracking-wide text-[#FF1738] tabular-nums whitespace-nowrap leading-none"
+                  style={{
+                    left: `${coreEndPct}%`,
+                    transform: outLabelTransform,
+                  }}
+                >
+                  OUT {formatTime(coreWindow.endSec)}
+                </span>
               </div>
 
-              {/* Interactive Waveform Canvas */}
               <div
-                className="relative h-24 flex items-center gap-[3px] select-none cursor-pointer rounded-xl overflow-hidden"
+                className="relative h-24 w-full flex items-center gap-[2px] sm:gap-[3px] select-none cursor-pointer rounded-xl overflow-hidden bg-black/[0.04] dark:bg-white/[0.03]"
                 onClick={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
                   const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                  onSeek(Math.round(pct * effectiveDuration));
+                  onSeek(Math.round(pct * windowDuration));
                 }}
                 role="slider"
                 aria-label="Track playback position waveform"
                 aria-valuemin={0}
-                aria-valuemax={effectiveDuration}
+                aria-valuemax={windowDuration}
                 aria-valuenow={Math.round(clampedTime)}
               >
-                {/* Crimson IN / OUT Bracket Overlay */}
-                {!isFullTrackOverride && (
+                {/* Dimmed inactive regions outside Core Mix Window */}
+                {coreStartPct > 0.2 && (
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute top-0 bottom-0 bg-[#FF1738]/10 border-x-2 border-[#FF1738]"
-                    style={{
-                      left: `${startRatio * 100}%`,
-                      width: `${Math.max(4, (endCueRatio - startRatio) * 100)}%`,
-                    }}
+                    className="pointer-events-none absolute top-0 bottom-0 left-0 bg-black/[0.06] dark:bg-black/35 z-[5]"
+                    style={{ width: `${coreStartPct}%` }}
+                  />
+                )}
+                {coreEndPct < 99.8 && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-0 bottom-0 right-0 bg-black/[0.06] dark:bg-black/35 z-[5]"
+                    style={{ width: `${100 - coreEndPct}%` }}
                   />
                 )}
 
+                {/* Highlighted red Core Mix playback range segment */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-0 bottom-0 bg-[#FF1738]/[0.12] dark:bg-[#FF1738]/[0.16] border-x-[1.5px] border-[#FF1738] z-[15]"
+                  style={{
+                    left: `${coreStartPct}%`,
+                    width: `${coreWidthPct}%`,
+                  }}
+                />
+
                 {waveformBars.map((amp, i) => {
                   const barPos = (i + 0.5) / waveformBars.length;
-                  const isPlayed = barPos <= progressRatio;
-                  const inWindow =
-                    isFullTrackOverride || (barPos >= startRatio && barPos <= endCueRatio);
+                  const inCoreRange = barPos >= coreStartRatio && barPos <= coreEndRatio;
+                  const isPlayedInCore = inCoreRange && barPos <= progressRatio;
                   return (
                     <div
                       key={i}
@@ -492,11 +476,11 @@ export function LiveDjConsole({
                     >
                       <div
                         className={`w-full rounded-full transition-colors ${
-                          isPlayed
-                            ? "bg-[#FF1738]"
-                            : inWindow
-                              ? "bg-[#111111]/65 hover:bg-[#111111] dark:bg-white/75 dark:hover:bg-white"
-                              : "bg-black/15 hover:bg-black/30 dark:bg-white/15 dark:hover:bg-white/30"
+                          !inCoreRange
+                            ? "bg-black/[0.15] hover:bg-black/[0.28] dark:bg-white/[0.15] dark:hover:bg-white/[0.28]"
+                            : isPlayedInCore
+                              ? "bg-[#FF1738]"
+                              : "bg-[#FF1738]/45 hover:bg-[#FF1738]/70 dark:bg-[#FF1738]/50 dark:hover:bg-[#FF1738]/75"
                         }`}
                         style={{ height: `${Math.round(amp * 100)}%` }}
                       />
@@ -504,144 +488,29 @@ export function LiveDjConsole({
                   );
                 })}
 
-                {/* Playhead Needle */}
+                {/* Thin vertical live playback-position indicator */}
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute z-20 top-0 bottom-0 w-0.5 bg-[#111111] dark:bg-white shadow-[0_0_8px_rgba(0,0,0,0.35)] dark:shadow-[0_0_8px_rgba(255,255,255,0.85)]"
+                  className="pointer-events-none absolute z-20 top-0 bottom-0 w-[2px] -translate-x-1/2 bg-[#111111] dark:bg-white shadow-[0_0_8px_rgba(0,0,0,0.35)] dark:shadow-[0_0_8px_rgba(255,255,255,0.85)]"
                   style={{ left: `${progressRatio * 100}%` }}
                 />
               </div>
 
-              {/* Clean Footer Under Waveform: Duration + Optional Edit Range Trigger */}
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#666666] dark:text-[#A1A1A1] tabular-nums">
-                <span>
-                  0:00 <span className="text-black/25 dark:text-white/30">·</span>{" "}
-                  {isFullTrackOverride
-                    ? "Full Track"
-                    : `${formatTime(startCueSec)} → ${formatTime(endCueSec)}`}{" "}
-                  <span className="text-black/25 dark:text-white/30">·</span> {formatTime(effectiveDuration)}
-                </span>
-
-                <button
-                  type="button"
-                  onClick={() => setShowRangeEditor((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 px-3 min-h-[36px] rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors ${
-                    showRangeEditor
-                      ? "bg-[#FF1738]/12 dark:bg-[#FF1738]/15 border-[#FF1738] text-[#111111] dark:text-white"
-                      : "bg-white dark:bg-[#141414] border-black/[0.1] dark:border-white/[0.1] text-[#555555] hover:text-[#111111] dark:text-[#A1A1A1] dark:hover:text-white"
-                  }`}
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#FF1738]" />
-                  <span>{showRangeEditor ? "Hide Range Editor" : "Edit Song Range"}</span>
-                </button>
+              <div className="flex items-center justify-between text-xs font-medium text-[#666666] dark:text-[#A1A1A1] tabular-nums">
+                <span>{formatTime(clampedTime)}</span>
+                <span>{formatTime(windowDuration)}</span>
               </div>
-
-              {/* Optional Manual Song Range Editor Drawer */}
-              {showRangeEditor && (
-                <div className="rounded-2xl bg-white dark:bg-[#141414] border border-black/[0.08] dark:border-white/[0.08] p-4 space-y-3.5 shadow-sm dark:shadow-none">
-                  {deckASong.sections && deckASong.sections.length > 0 && (
-                    <div className="space-y-2">
-                      <p className="text-xs font-medium text-[#666666] dark:text-[#A1A1A1]">
-                        Jump to detected section:
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {deckASong.sections.slice(0, 8).map((sec) => {
-                          const active =
-                            !isFullTrackOverride &&
-                            Math.abs(sec.startSec - rangeStartForSlider) <= 4 &&
-                            deckASong.activeSectionLabel === sec.label;
-                          return (
-                            <button
-                              key={sec.id}
-                              type="button"
-                              onClick={() => {
-                                const nextEnd = Math.max(
-                                  sec.startSec + 20,
-                                  Math.min(effectiveDuration - 2, sec.endSec)
-                                );
-                                onUpdateTrackWindow(deckASong.id, sec.startSec, nextEnd, sec.label);
-                                onSeek(sec.startSec);
-                              }}
-                              className={`px-3 min-h-[34px] rounded-lg text-xs font-medium border tabular-nums whitespace-nowrap transition-colors ${
-                                active
-                                  ? "bg-[#FF1738] border-[#FF1738] text-white"
-                                  : "bg-[#F4F4F4] dark:bg-[#0B0B0B] border-black/[0.08] dark:border-white/[0.08] text-[#555555] hover:text-[#111111] dark:text-[#A1A1A1] dark:hover:text-white"
-                              }`}
-                            >
-                              {sec.label} ({formatTime(sec.startSec)}–{formatTime(sec.endSec)})
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    <div className="flex items-center gap-2.5">
-                      <label
-                        htmlFor="dj-in-cue-slider"
-                        className="text-xs font-semibold text-[#666666] dark:text-[#A1A1A1] whitespace-nowrap"
-                      >
-                        IN
-                      </label>
-                      <input
-                        id="dj-in-cue-slider"
-                        type="range"
-                        min={0}
-                        max={Math.max(10, rangeEndForSlider - 14)}
-                        value={rangeStartForSlider}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          onUpdateTrackWindow(
-                            deckASong.id,
-                            val,
-                            Math.max(val + 14, rangeEndForSlider)
-                          );
-                        }}
-                        className="flex-1 min-w-[90px] accent-[#FF1738] cursor-pointer"
-                      />
-                      <span className="text-xs font-bold text-[#111111] dark:text-white tabular-nums whitespace-nowrap">
-                        {formatTime(rangeStartForSlider)}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-2.5">
-                      <label
-                        htmlFor="dj-out-cue-slider"
-                        className="text-xs font-semibold text-[#666666] dark:text-[#A1A1A1] whitespace-nowrap"
-                      >
-                        OUT
-                      </label>
-                      <input
-                        id="dj-out-cue-slider"
-                        type="range"
-                        min={rangeStartForSlider + 14}
-                        max={Math.max(rangeStartForSlider + 18, effectiveDuration)}
-                        value={rangeEndForSlider}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          onUpdateTrackWindow(deckASong.id, rangeStartForSlider, val);
-                        }}
-                        className="flex-1 min-w-[90px] accent-[#FF1738] cursor-pointer"
-                      />
-                      <span className="text-xs font-bold text-[#111111] dark:text-white tabular-nums whitespace-nowrap">
-                        {formatTime(rangeEndForSlider)}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
             </div>
           </section>
 
-          {/* DECK B — QUEUING */}
+          {/* DECK B — NEXT TRACK */}
           <section className="lg:col-span-5 rounded-2xl bg-white dark:bg-[#141414] border border-black/[0.08] dark:border-white/[0.08] p-5 sm:p-6 space-y-4 min-w-0 shadow-sm dark:shadow-none">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-bold tracking-[0.16em] uppercase">
                 <span className="text-[#666666] dark:text-[#A1A1A1]">Deck B</span>
                 <span className="text-black/25 dark:text-white/25" aria-hidden="true">·</span>
                 <span className={isNextLocked ? "text-[#FF1738]" : "text-[#666666] dark:text-[#A1A1A1]"}>
-                  {isNextLocked ? "Locked Next" : "Queuing"}
+                  {isNextLocked ? "Locked Next" : "Up Next"}
                 </span>
               </div>
 
@@ -671,10 +540,10 @@ export function LiveDjConsole({
                   <Artwork
                     src={deckBSong.coverUrl}
                     alt={deckBSong.title}
-                    className="w-14 h-14 rounded-xl border border-black/[0.08] dark:border-white/[0.08] shrink-0 opacity-90"
+                    className="w-16 h-16 rounded-xl border border-black/[0.08] dark:border-white/[0.08] shrink-0 opacity-90"
                   />
                   <div className="min-w-0 flex-1">
-                    <h2 className="font-display text-2xl sm:text-3xl font-extrabold uppercase tracking-tight text-[#111111]/65 dark:text-white/60 leading-tight line-clamp-2">
+                    <h2 className="font-display text-2xl sm:text-3xl font-extrabold uppercase tracking-tight text-[#111111]/75 dark:text-white/75 leading-tight line-clamp-2">
                       {deckBSong.title}
                     </h2>
                     <p className="text-sm sm:text-base text-[#666666] dark:text-[#A1A1A1] mt-1 truncate">
@@ -683,52 +552,47 @@ export function LiveDjConsole({
                   </div>
                 </div>
 
-                <div className="pt-3 border-t border-black/[0.07] dark:border-white/[0.06] space-y-2 text-xs text-[#666666] dark:text-[#A1A1A1] tabular-nums">
+                {/* Clean musical metadata */}
+                <div className="pt-3 border-t border-black/[0.07] dark:border-white/[0.06] space-y-2.5 text-xs text-[#666666] dark:text-[#A1A1A1] tabular-nums">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span>
-                      IN{" "}
-                      <strong className="text-[#111111] dark:text-white">
-                        {formatTime(deckBSong.selectedStartSec || 0)}
-                      </strong>{" "}
-                      → OUT{" "}
-                      <strong className="text-[#111111] dark:text-white">
-                        {formatTime(
-                          deckBSong.selectedEndSec ??
-                            deckBSong.recommendedTransitionSec ??
-                            deckBSong.duration
-                        )}
-                      </strong>
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {deckBSong.activeSectionLabel || "Full Track"}
-                    </span>
-                    {typeof (deckBSong.estimatedTempoBpm || deckBSong.bpm) === "number" &&
-                      (deckBSong.estimatedTempoBpm || deckBSong.bpm)! > 0 && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>{deckBSong.estimatedTempoBpm || deckBSong.bpm} BPM</span>
-                        </>
-                      )}
-                    {(deckBSong.energyLabel || typeof deckBSong.energyScore === "number") && (
+                    <span>{formatTime(deckBSong.duration)}</span>
+                    {typeof deckBBpm === "number" && deckBBpm > 0 && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span>
-                          {deckBSong.energyLabel || `${deckBSong.energyScore}% Energy`}
-                        </span>
+                        <span>{deckBBpm} BPM</span>
                       </>
                     )}
-                    {deckBSong.transitionType && (
+                    {(deckBSong.musicalKey || deckBSong.camelotKey) && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span>{TRANSITION_LABELS[deckBSong.transitionType]}</span>
+                        <span>{deckBSong.musicalKey || deckBSong.camelotKey}</span>
                       </>
                     )}
                   </div>
-                  {deckBSong.transitionNote && (
-                    <p className="text-xs text-[#666666] dark:text-[#A1A1A1]/85 leading-relaxed">
-                      {deckBSong.transitionNote}
-                    </p>
+
+                  {/* Minimal active crossfade bar */}
+                  {transitionStage !== "idle" && (
+                    <div className="space-y-1 pt-0.5">
+                      <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#FF1738]">
+                        <span>
+                          {transitionStage === "preparing"
+                            ? "Preparing Next Track"
+                            : "Mixing Into Deck B"}
+                        </span>
+                        <span>{Math.round(transitionProgress * 100)}%</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-black/[0.08] dark:bg-white/[0.08] overflow-hidden">
+                        <div
+                          className="h-full bg-[#FF1738] transition-all duration-150"
+                          style={{
+                            width: `${Math.max(
+                              transitionStage === "preparing" ? 12 : 4,
+                              Math.round(transitionProgress * 100)
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
                   )}
                 </div>
 
@@ -783,40 +647,90 @@ export function LiveDjConsole({
           </section>
         </div>
 
-        {/* AI DJ AGENT BAR */}
-        <section className="border-y border-black/[0.09] dark:border-white/[0.1] py-3.5">
-          <div className="flex flex-wrap items-baseline gap-3">
-            <span className="text-xs font-extrabold tracking-[0.18em] text-[#FF1738] uppercase shrink-0">
-              AI DJ
-            </span>
-            <p className="font-display text-sm sm:text-base font-bold uppercase tracking-wide text-[#111111] dark:text-white/95 flex-1 min-w-[200px]">
-              {agentMessage}
-            </p>
+        {/* STREAMLINED MIX TRANSITION BAR (INTENSITY + CROSSFADE ONLY) */}
+        <section className="rounded-2xl bg-white dark:bg-[#141414] border border-black/[0.08] dark:border-white/[0.08] px-4 sm:px-5 py-3.5 shadow-sm dark:shadow-none">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {/* Transition Intensity Selector */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#666666] dark:text-[#A1A1A1]">
+                Transition Intensity
+              </span>
+              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F4F4F4] dark:bg-[#0B0B0B] border border-black/[0.08] dark:border-white/[0.08]">
+                {(["smooth", "balanced", "energetic"] as TransitionIntensity[]).map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    onClick={() => onChangeTransitionIntensity(lvl)}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold capitalize transition-colors ${
+                      transitionIntensity === lvl
+                        ? "bg-[#FF1738] text-white"
+                        : "text-[#666666] dark:text-[#A1A1A1] hover:text-[#111111] dark:hover:text-white"
+                    }`}
+                  >
+                    {lvl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Crossfade Duration: Auto or 2s-12s */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeCrossfadeMode(crossfadeMode === "auto" ? "manual" : "auto")
+                }
+                className={`px-3 min-h-[36px] rounded-xl text-xs font-semibold border transition-colors ${
+                  crossfadeMode === "auto"
+                    ? "bg-[#FF1738]/12 border-[#FF1738]/60 text-[#111111] dark:text-white"
+                    : "bg-[#F4F4F4] dark:bg-[#0B0B0B] border-black/[0.1] dark:border-white/[0.1] text-[#666666] dark:text-[#A1A1A1]"
+                }`}
+              >
+                Crossfade: {crossfadeMode === "auto" ? "Auto" : `${crossfadeSec}s`}
+              </button>
+              {crossfadeMode === "manual" && (
+                <input
+                  type="range"
+                  min={2}
+                  max={12}
+                  step={1}
+                  value={crossfadeSec}
+                  aria-label="Manual crossfade duration seconds"
+                  onChange={(e) => onChangeCrossfadeSec(Number(e.target.value))}
+                  className="w-28 accent-[#FF1738] cursor-pointer"
+                />
+              )}
+            </div>
           </div>
         </section>
 
-        {/* NAUX-STYLE DUAL PRIMARY ACTION BUTTONS: SKIP + PLAY FULL */}
+        {/* PRIMARY PLAYBACK CONTROLS: PAUSE/PLAY + SKIP */}
         <section className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <button
               type="button"
-              onClick={onSkipWithLearning}
-              className="w-full min-h-[70px] rounded-2xl bg-[#FF1738] hover:bg-[#E01230] active:scale-[0.99] text-white font-display text-2xl sm:text-3xl font-extrabold uppercase tracking-wider flex items-center justify-center gap-3 shadow-[0_12px_34px_rgba(255,23,56,0.28)] whitespace-nowrap transition-all"
+              onClick={onTogglePlay}
+              className="w-full min-h-[68px] rounded-2xl border-2 border-black/15 hover:border-black/35 dark:border-white/20 dark:hover:border-white/45 bg-white hover:bg-[#F2F2F2] dark:bg-[#0D0D0D] dark:hover:bg-[#161616] active:scale-[0.99] text-[#111111] dark:text-white font-display text-2xl sm:text-3xl font-extrabold uppercase tracking-wider flex items-center justify-center gap-3 whitespace-nowrap transition-all"
             >
-              <span>SKIP</span>
+              {isPlaying ? (
+                <>
+                  <Pause className="w-6 h-6 text-[#FF1738] fill-[#FF1738]" />
+                  <span>PAUSE</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-6 h-6 text-[#FF1738] fill-[#FF1738]" />
+                  <span>PLAY</span>
+                </>
+              )}
             </button>
 
             <button
               type="button"
-              onClick={onPlayFullTrack}
-              className={`w-full min-h-[70px] rounded-2xl border-2 active:scale-[0.99] font-display text-2xl sm:text-3xl font-extrabold uppercase tracking-wider flex items-center justify-center gap-3 whitespace-nowrap transition-all ${
-                isFullTrackOverride
-                  ? "bg-black/[0.06] dark:bg-white/[0.1] border-[#FF1738] text-[#111111] dark:text-white"
-                  : "bg-white hover:bg-[#F2F2F2] dark:bg-[#0D0D0D] dark:hover:bg-[#161616] border-black/20 hover:border-black/45 dark:border-white/25 dark:hover:border-white/50 text-[#111111]/85 hover:text-[#111111] dark:text-white/80 dark:hover:text-white"
-              }`}
+              onClick={onSkipWithLearning}
+              className="w-full min-h-[68px] rounded-2xl bg-[#FF1738] hover:bg-[#E01230] active:scale-[0.99] text-white font-display text-2xl sm:text-3xl font-extrabold uppercase tracking-wider flex items-center justify-center gap-3 shadow-[0_12px_34px_rgba(255,23,56,0.28)] whitespace-nowrap transition-all"
             >
-              {isFullTrackOverride && <Check className="w-6 h-6 text-[#FF1738]" />}
-              <span>{isFullTrackOverride ? "FULL TRACK" : "PLAY FULL"}</span>
+              <span>SKIP</span>
             </button>
           </div>
 
@@ -925,11 +839,7 @@ export function LiveDjConsole({
                       </p>
                       <p className="text-xs text-[#666666] dark:text-[#A1A1A1] truncate tabular-nums">
                         {song.singer || song.artist}
-                        {song.activeSectionLabel ? ` · ${song.activeSectionLabel}` : ""}
-                        {typeof song.selectedStartSec === "number" &&
-                        typeof song.selectedEndSec === "number"
-                          ? ` · IN ${formatTime(song.selectedStartSec)} → OUT ${formatTime(song.selectedEndSec)}`
-                          : ` · ${formatTime(song.duration)}`}
+                        {` · ${formatTime(song.duration)}`}
                         {typeof (song.estimatedTempoBpm || song.bpm) === "number" &&
                         (song.estimatedTempoBpm || song.bpm)! > 0
                           ? ` · ${song.estimatedTempoBpm || song.bpm} BPM`

@@ -28,11 +28,16 @@ import type {
   DjSessionResponse,
   SkippedTrackFeedback,
   Song,
+  TransitionIntensity,
 } from "../../types/music";
 import { aiService } from "../../services/aiService";
 import { musicService } from "../../services/musicService";
 import { api, extractApiError } from "../../services/api";
-import { useAudioPlayer, useAudioProgress } from "../../context/AudioPlayerContext";
+import {
+  PLAYBACK_SESSION_ENDED_EVENT,
+  useAudioPlayer,
+  useAudioProgress,
+} from "../../context/AudioPlayerContext";
 import { useLibrary } from "../../context/LibraryContext";
 import { useToast } from "../../context/ToastContext";
 import { Artwork } from "../../components/common/Artwork";
@@ -43,7 +48,6 @@ import { formatTime } from "../../utils/format";
 import { toRenderableText } from "../../utils/errorUtils";
 
 const DJ_SESSION_STORAGE_KEY = "ovara_ai_dj_session_v2";
-const QUEUE_WAVEFORM_BARS = 56;
 
 const RETRO_DECADES: Array<{ id: string; label: string }> = [
   { id: "all", label: "All Retro" },
@@ -54,9 +58,9 @@ const RETRO_DECADES: Array<{ id: string; label: string }> = [
 
 const PREPARATION_STEPS = [
   "Choosing songs for your mode",
-  "Finding best song moments",
-  "Matching tempo & energy",
-  "Preparing your mix",
+  "Analyzing beats, vocals & structure",
+  "Matching tempo, key & energy",
+  "Preparing your live DJ mix",
 ];
 
 interface PersistedDjSession {
@@ -68,8 +72,6 @@ interface PersistedDjSession {
   session: DjSessionResponse | null;
   lockedIds: string[];
   skippedTracks: SkippedTrackFeedback[];
-  transitionCues: Record<string, number>;
-  agentMessage: string;
 }
 
 function readPersistedDjSession(): Partial<PersistedDjSession> | null {
@@ -82,42 +84,29 @@ function readPersistedDjSession(): Partial<PersistedDjSession> | null {
   }
 }
 
-function buildMiniWaveform(seedText: string): number[] {
-  let hash = 2166136261;
-  for (let i = 0; i < seedText.length; i += 1) {
-    hash ^= seedText.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const bars: number[] = [];
-  for (let i = 0; i < QUEUE_WAVEFORM_BARS; i += 1) {
-    hash ^= i * 31 + 17;
-    hash = Math.imul(hash, 16777619);
-    const norm = ((hash >>> 0) % 1000) / 1000;
-    const envelope = Math.sin((i / QUEUE_WAVEFORM_BARS) * Math.PI) * 0.42 + 0.58;
-    bars.push(Number(Math.max(0.2, Math.min(1, (0.28 + norm * 0.72) * envelope)).toFixed(3)));
-  }
-  return bars;
-}
-
 export function AiDjPage() {
   const navigate = useNavigate();
   const {
     currentTrack,
     isPlaying,
     isTransitionFading,
-    isFullTrackOverride,
-    providerCapabilities,
-    setAutoMixEnabled,
-    playCurrentTrackFull,
+    transitionProgress,
+    transitionStage,
+    autoMixTransitionSec,
+    autoMixIntensity,
+    autoMixCrossfadeMode,
+    setAutoMixTransitionSec,
+    setAutoMixIntensity,
+    setAutoMixCrossfadeMode,
     playTrack,
     togglePlay,
     seek,
     setDjQueueAndPlay,
-    updateQueueTrackWindow,
     replaceUpcomingQueue,
     addToQueue,
     playNextInQueue,
     setFullScreenOpen,
+    endPlaybackSession,
   } = useAudioPlayer();
   const { currentTime, duration } = useAudioProgress();
   const { createPlaylist, recentlyPlayed } = useLibrary();
@@ -148,14 +137,6 @@ export function AiDjPage() {
   const [skippedTracks, setSkippedTracks] = useState<SkippedTrackFeedback[]>(
     saved?.skippedTracks || []
   );
-  const [transitionCues, setTransitionCues] = useState<Record<string, number>>(
-    saved?.transitionCues || {}
-  );
-  const [agentMessage, setAgentMessage] = useState<string>(
-    saved?.agentMessage ||
-      "Pick a mode, choose artists if you'd like, and press START DJ."
-  );
-  const [expandedEditId, setExpandedEditId] = useState<string | null>(null);
 
   const [isLiveConsoleOpen, setIsLiveConsoleOpen] = useState(false);
   const [startingDj, setStartingDj] = useState(false);
@@ -191,9 +172,29 @@ export function AiDjPage() {
     [selectedArtists]
   );
 
+  // Clear local DJ session & close live console immediately when playback is terminated globally (e.g. Shake-to-Quit)
+  useEffect(() => {
+    const onSessionEnded = () => {
+      setIsLiveConsoleOpen(false);
+      setSession(null);
+      setLockedIds([]);
+      try {
+        sessionStorage.removeItem(DJ_SESSION_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+    };
+    window.addEventListener(PLAYBACK_SESSION_ENDED_EVENT, onSessionEnded);
+    return () => window.removeEventListener(PLAYBACK_SESSION_ENDED_EVENT, onSessionEnded);
+  }, []);
+
   // Persist active session state cleanly across navigation
   useEffect(() => {
     try {
+      if (!session) {
+        sessionStorage.removeItem(DJ_SESSION_STORAGE_KEY);
+        return;
+      }
       const payload: PersistedDjSession = {
         mode: selectedMode,
         retroDecade,
@@ -203,15 +204,12 @@ export function AiDjPage() {
         session,
         lockedIds,
         skippedTracks: skippedTracks.slice(-35),
-        transitionCues,
-        agentMessage,
       };
       sessionStorage.setItem(DJ_SESSION_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors
     }
   }, [
-    agentMessage,
     lockedIds,
     moodInput,
     retroDecade,
@@ -220,7 +218,6 @@ export function AiDjPage() {
     session,
     skippedTracks,
     strictArtistsOnly,
-    transitionCues,
   ]);
 
   // Fetch dynamic artist directory whenever mode or search changes
@@ -304,6 +301,11 @@ export function AiDjPage() {
         strictArtistsOnly: selectedArtists.length > 0 ? strictArtistsOnly : false,
         mood: moodInput.trim() || activeModeMeta.samplePrompt,
         playBestSection: true,
+        avoidTuneEnabled: true,
+        avoidStartingEnabled: true,
+        transitionIntensity: autoMixIntensity,
+        crossfadeDurationSec:
+          autoMixCrossfadeMode === "manual" ? autoMixTransitionSec : null,
         currentTrack: currentTrack
           ? {
               id: currentTrack.id,
@@ -325,8 +327,6 @@ export function AiDjPage() {
 
       setSession(result);
       setLockedIds([]);
-      setTransitionCues({});
-      setAgentMessage(result.agentMessage);
 
       if (result.tracks.length === 0) {
         setSessionError(
@@ -341,7 +341,14 @@ export function AiDjPage() {
       setDjQueueAndPlay(result.tracks, 0, {
         autoMix: true,
         playBestSection: true,
-        transitionDurationSec: result.transitionDurationSec || 4,
+        avoidTuneEnabled: true,
+        avoidStartingEnabled: true,
+        intensity: autoMixIntensity,
+        crossfadeMode: autoMixCrossfadeMode,
+        transitionDurationSec:
+          autoMixCrossfadeMode === "manual"
+            ? autoMixTransitionSec
+            : result.transitionDurationSec || 5,
       });
       setIsLiveConsoleOpen(true);
       showToast(`${result.title} — ${result.tracks.length} tracks ready`, "success");
@@ -358,7 +365,12 @@ export function AiDjPage() {
             mode: result.mode,
             phase: result.phase,
             transitionPreset: result.transitionPreset || "normal",
+            transitionIntensity: autoMixIntensity,
+            crossfadeDurationSec:
+              autoMixCrossfadeMode === "manual" ? autoMixTransitionSec : null,
             playBestSection: true,
+            avoidTuneEnabled: true,
+            avoidStartingEnabled: true,
           })
           .then((updates) => {
             if (!updates.length) return;
@@ -431,6 +443,11 @@ export function AiDjPage() {
         trackCount: remainingNeeded,
         mood: moodInput.trim() || activeModeMeta.samplePrompt,
         playBestSection: true,
+        avoidTuneEnabled: true,
+        avoidStartingEnabled: true,
+        transitionIntensity: autoMixIntensity,
+        crossfadeDurationSec:
+          autoMixCrossfadeMode === "manual" ? autoMixTransitionSec : null,
         currentTrack: activeOrFirst
           ? {
               id: activeOrFirst.id,
@@ -462,7 +479,6 @@ export function AiDjPage() {
         limitationNotice: regenerated.limitationNotice,
         agentMessage: nextMsg,
       });
-      setAgentMessage(nextMsg);
       syncAudioUpcomingAfterSessionEdit(mergedTracks, activeOrFirst?.id);
       showToast("Upcoming DJ queue updated", "success");
     } catch (err) {
@@ -473,6 +489,9 @@ export function AiDjPage() {
   }, [
     activeDeckIndex,
     activeModeMeta.samplePrompt,
+    autoMixCrossfadeMode,
+    autoMixIntensity,
+    autoMixTransitionSec,
     isRegenerating,
     lockedSet,
     moodInput,
@@ -491,19 +510,10 @@ export function AiDjPage() {
     (trackId: string) => {
       setLockedIds((prev) => {
         const exists = prev.includes(trackId);
-        const next = exists ? prev.filter((id) => id !== trackId) : [...prev, trackId];
-        const song = session?.tracks.find((t) => t.id === trackId);
-        if (song) {
-          setAgentMessage(
-            exists
-              ? `Unlocked "${song.title}" — AI DJ can replace it during regeneration.`
-              : `Locked "${song.title}" in queue.`
-          );
-        }
-        return next;
+        return exists ? prev.filter((id) => id !== trackId) : [...prev, trackId];
       });
     },
-    [session?.tracks]
+    []
   );
 
   const handleRemoveTrack = useCallback(
@@ -515,7 +525,6 @@ export function AiDjPage() {
       setLockedIds((prev) => prev.filter((id) => id !== trackId));
       syncAudioUpcomingAfterSessionEdit(updated);
       if (target) {
-        setAgentMessage(`Removed "${target.title}" from the upcoming DJ queue.`);
         showToast(`Removed "${target.title}"`, "default");
       }
     },
@@ -539,7 +548,6 @@ export function AiDjPage() {
       next.splice(toIndex, 0, moved);
       setSession({ ...session, tracks: next });
       syncAudioUpcomingAfterSessionEdit(next);
-      setAgentMessage(`Moved "${moved.title}" to slot #${toIndex + 1}.`);
     },
     [session, syncAudioUpcomingAfterSessionEdit]
   );
@@ -563,19 +571,14 @@ export function AiDjPage() {
         selectedStartSec: 0,
         selectedEndSec: fallbackDur,
         recommendedTransitionSec: fallbackDur,
-        activeSectionLabel: "Analyzing sections...",
         activeSectionConfidence: "estimated_unverified",
         transitionDurationSec: session.transitionDurationSec || 4,
-        transitionNote: "Added manually to live DJ set",
       };
       const nextTracks = [...session.tracks];
       nextTracks.splice(insertAt, 0, newTrack);
       setSession({ ...session, tracks: nextTracks });
       setLockedIds((prev) => Array.from(new Set([...prev, song.id])));
       syncAudioUpcomingAfterSessionEdit(nextTracks);
-      setAgentMessage(
-        `Added "${song.title}" ${position === "next" ? "to Deck B (up next)" : "to the end of set"}.`
-      );
       showToast(`Added "${song.title}" to DJ session`, "success");
 
       void aiService
@@ -583,6 +586,8 @@ export function AiDjPage() {
           song,
           mode: selectedMode,
           playBestSection: true,
+          avoidTuneEnabled: true,
+          avoidStartingEnabled: true,
         })
         .then(({ analysis, window: win }) => {
           const prevSess = sessionRef.current;
@@ -606,9 +611,11 @@ export function AiDjPage() {
                     activeSectionLabel: win.activeSectionLabel,
                     activeSectionType: win.activeSectionType,
                     activeSectionConfidence: win.activeSectionConfidence,
+                    analysisProvenance: win.analysisProvenance,
+                    aiReason: win.aiReason,
+                    avoidSegments: win.avoidSegments,
                     transitionType: win.transitionType,
                     transitionDurationSec: win.transitionDurationSec,
-                    transitionNote: `Added & cued: ${win.transitionNote}`,
                   }
                 : t
             );
@@ -653,78 +660,65 @@ export function AiDjPage() {
     }
 
     if (nextIdx < session.tracks.length) {
-      const nextSong = session.tracks[nextIdx];
       setDjQueueAndPlay(session.tracks, nextIdx, {
         autoMix: true,
         playBestSection: true,
-        transitionDurationSec: session.transitionDurationSec || 4,
+        avoidTuneEnabled: true,
+        avoidStartingEnabled: true,
+        intensity: autoMixIntensity,
+        crossfadeMode: autoMixCrossfadeMode,
+        transitionDurationSec:
+          autoMixCrossfadeMode === "manual"
+            ? autoMixTransitionSec
+            : session.transitionDurationSec || 4,
       });
-      setAgentMessage(
-        `Skipped "${skipped?.title || "track"}" — now live: "${nextSong.title}" (${nextSong.singer || nextSong.artist}).`
-      );
     } else {
       showToast("Reached end of queue — regenerate upcoming for more tracks", "default");
-      setAgentMessage("End of current queue reached. Regenerate upcoming to continue.");
     }
-  }, [activeDeckIndex, session, setDjQueueAndPlay, showToast]);
+  }, [
+    activeDeckIndex,
+    autoMixCrossfadeMode,
+    autoMixIntensity,
+    autoMixTransitionSec,
+    session,
+    setDjQueueAndPlay,
+    showToast,
+  ]);
 
   const handlePlayNextNow = useCallback(() => {
     if (!session) return;
     const currIdx = Math.max(0, activeDeckIndex);
     const nextIdx = currIdx + 1;
     if (nextIdx < session.tracks.length) {
-      const nextSong = session.tracks[nextIdx];
       setDjQueueAndPlay(session.tracks, nextIdx, {
         autoMix: true,
         playBestSection: true,
-        transitionDurationSec: session.transitionDurationSec || 4,
+        avoidTuneEnabled: true,
+        avoidStartingEnabled: true,
+        intensity: autoMixIntensity,
+        crossfadeMode: autoMixCrossfadeMode,
+        transitionDurationSec:
+          autoMixCrossfadeMode === "manual"
+            ? autoMixTransitionSec
+            : session.transitionDurationSec || 4,
       });
-      setAgentMessage(
-        `Now playing Deck B: "${nextSong.title}" at ${formatTime(nextSong.selectedStartSec || 0)}.`
-      );
     }
-  }, [activeDeckIndex, session, setDjQueueAndPlay]);
-
-  const handleUpdateTrackWindow = useCallback(
-    (trackId: string, startSec: number, endSec: number, sectionLabel?: string) => {
-      const safeStart = Math.max(0, Math.round(startSec));
-      const safeEnd = Math.max(safeStart + 14, Math.round(endSec));
-      setTransitionCues((prev) => ({ ...prev, [trackId]: safeEnd }));
-      setSession((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          tracks: prev.tracks.map((t) =>
-            t.id === trackId
-              ? {
-                  ...t,
-                  selectedStartSec: safeStart,
-                  selectedEndSec: safeEnd,
-                  recommendedTransitionSec: safeEnd,
-                  recommendedDurationSec: safeEnd - safeStart,
-                  activeSectionLabel: sectionLabel || t.activeSectionLabel,
-                }
-              : t
-          ),
-        };
-      });
-      updateQueueTrackWindow(trackId, safeStart, safeEnd, sectionLabel);
-      setAgentMessage(
-        `Updated track range to IN ${formatTime(safeStart)} → OUT ${formatTime(safeEnd)}.`
-      );
-    },
-    [updateQueueTrackWindow]
-  );
+  }, [
+    activeDeckIndex,
+    autoMixCrossfadeMode,
+    autoMixIntensity,
+    autoMixTransitionSec,
+    session,
+    setDjQueueAndPlay,
+  ]);
 
   const handleEndSession = useCallback(() => {
     setIsLiveConsoleOpen(false);
-    setAutoMixEnabled(false);
     setSession(null);
     setLockedIds([]);
-    sessionStorage.removeItem(DJ_SESSION_STORAGE_KEY);
-    setAgentMessage("DJ session ended cleanly.");
-    showToast("DJ session ended", "default");
-  }, [setAutoMixEnabled, showToast]);
+    endPlaybackSession();
+    showToast("Session ended", "default");
+  }, [endPlaybackSession, showToast]);
 
   const handleSaveSessionAsPlaylist = () => {
     if (!session || session.tracks.length === 0) return;
@@ -833,9 +827,6 @@ export function AiDjPage() {
     };
     setSkippedTracks((prev) => [...prev, feedback].slice(-35));
     setNextSuggestions((prev) => prev.filter((item) => item.id !== song.id));
-    setAgentMessage(
-      `Skipped suggestion "${song.title}" — tuning future picks away from that style.`
-    );
     showToast("Feedback saved", "default");
   };
 
@@ -1161,6 +1152,59 @@ export function AiDjPage() {
           />
         </div>
 
+        {/* AI DJ Mixing Engine Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-black/[0.07] dark:border-white/[0.07]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-[#666666] dark:text-[#A1A1A1]">
+              Transition Intensity:
+            </span>
+            <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F4F4F4] dark:bg-[#0B0B0B] border border-black/[0.08] dark:border-white/[0.08]">
+              {(["smooth", "balanced", "energetic"] as TransitionIntensity[]).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => setAutoMixIntensity(lvl)}
+                  className={`px-3 py-1 rounded-lg text-xs font-semibold capitalize transition-colors ${
+                    autoMixIntensity === lvl
+                      ? "bg-[#FF1738] text-white"
+                      : "text-[#666666] dark:text-[#A1A1A1] hover:text-[#111111] dark:hover:text-white"
+                  }`}
+                >
+                  {lvl}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() =>
+                setAutoMixCrossfadeMode(autoMixCrossfadeMode === "auto" ? "manual" : "auto")
+              }
+              className={`px-3 min-h-[34px] rounded-xl border text-xs font-semibold transition-colors ${
+                autoMixCrossfadeMode === "auto"
+                  ? "bg-[#FF1738]/12 border-[#FF1738] text-[#111111] dark:text-white"
+                  : "bg-[#F4F4F4] dark:bg-[#0B0B0B] border-black/[0.1] dark:border-white/[0.1] text-[#666666] dark:text-[#A1A1A1]"
+              }`}
+            >
+              Crossfade: {autoMixCrossfadeMode === "auto" ? "Auto" : `${autoMixTransitionSec}s`}
+            </button>
+            {autoMixCrossfadeMode === "manual" && (
+              <input
+                type="range"
+                min={2}
+                max={12}
+                step={1}
+                value={autoMixTransitionSec}
+                aria-label="Manual crossfade seconds"
+                onChange={(e) => setAutoMixTransitionSec(Number(e.target.value))}
+                className="w-24 accent-[#FF1738] cursor-pointer"
+              />
+            )}
+          </div>
+        </div>
+
         {/* Footer Row: Active Config Summary + Smart Next + START DJ */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pt-2 border-t border-black/[0.07] dark:border-white/[0.07]">
           <div className="text-xs text-[#666666] dark:text-[#A1A1A1]">
@@ -1339,17 +1383,7 @@ export function AiDjPage() {
               const canMoveDown =
                 idx > Math.max(0, activeDeckIndex) && idx < session.tracks.length - 1;
               const songDur = Math.max(30, Math.round(song.duration || 210));
-              const startSec = song.selectedStartSec ?? 0;
-              const endSec =
-                transitionCues[song.id] ??
-                song.selectedEndSec ??
-                song.recommendedTransitionSec ??
-                songDur;
               const displayBpm = song.estimatedTempoBpm || song.bpm;
-              const isEditorOpen = expandedEditId === song.id;
-              const miniBars = buildMiniWaveform(`${song.id}-${song.title}`);
-              const startRatio = Math.max(0, Math.min(0.9, startSec / songDur));
-              const endRatio = Math.max(startRatio + 0.05, Math.min(1, endSec / songDur));
 
               return (
                 <div
@@ -1367,7 +1401,14 @@ export function AiDjPage() {
                       setDjQueueAndPlay(session.tracks, idx, {
                         autoMix: true,
                         playBestSection: true,
-                        transitionDurationSec: session.transitionDurationSec || 4,
+                        avoidTuneEnabled: true,
+                        avoidStartingEnabled: true,
+                        intensity: autoMixIntensity,
+                        crossfadeMode: autoMixCrossfadeMode,
+                        transitionDurationSec:
+                          autoMixCrossfadeMode === "manual"
+                            ? autoMixTransitionSec
+                            : session.transitionDurationSec || 4,
                       })
                     }
                     className="flex flex-col sm:flex-row sm:items-center gap-3 p-4 hover:bg-black/[0.03] dark:hover:bg-white/[0.03] cursor-pointer"
@@ -1403,11 +1444,11 @@ export function AiDjPage() {
                         </div>
                         <p className="text-xs text-[#666666] dark:text-[#A1A1A1] truncate mt-0.5 tabular-nums">
                           {song.singer || song.artist}
-                          {song.activeSectionLabel ? ` · ${song.activeSectionLabel}` : ""}
                           {` · ${formatTime(songDur)}`}
                           {typeof displayBpm === "number" && displayBpm > 0
                             ? ` · ${displayBpm} BPM`
                             : ""}
+                          {song.camelotKey ? ` · ${song.camelotKey}` : ""}
                         </p>
                       </div>
                     </div>
@@ -1416,18 +1457,6 @@ export function AiDjPage() {
                       className="flex items-center justify-end gap-1 shrink-0"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <button
-                        type="button"
-                        onClick={() => setExpandedEditId(isEditorOpen ? null : song.id)}
-                        className={`px-2.5 min-h-[36px] rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
-                          isEditorOpen
-                            ? "bg-[#FF1738] text-white"
-                            : "bg-black/[0.06] dark:bg-white/[0.06] text-[#555555] dark:text-[#A1A1A1] hover:text-[#111111] dark:hover:text-white hover:bg-black/[0.11] dark:hover:bg-white/[0.12]"
-                        }`}
-                      >
-                        {isEditorOpen ? "Done" : "Edit Range"}
-                      </button>
-
                       {idx > Math.max(0, activeDeckIndex) && (
                         <>
                           <button
@@ -1478,125 +1507,6 @@ export function AiDjPage() {
                       <TrackOptionsMenu song={song} />
                     </div>
                   </div>
-
-                  {/* Optional Manual Song Range Editor with Waveform + IN / OUT Markers */}
-                  {isEditorOpen && (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      className="px-4 pb-4 pt-3 border-t border-black/[0.06] dark:border-white/[0.05] bg-[#F7F7F7] dark:bg-[#0E0E0E] space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
-                        <span className="font-semibold text-[#111111] dark:text-white">
-                          {song.activeSectionLabel || "Custom Range"}
-                        </span>
-                        <span className="font-bold text-[#FF1738]">
-                          IN {formatTime(startSec)} → OUT {formatTime(endSec)}
-                        </span>
-                      </div>
-
-                      {/* Mini Waveform Preview with IN / OUT Highlight */}
-                      <div className="relative h-14 flex items-center gap-[2px] rounded-xl bg-white dark:bg-[#080808] border border-black/[0.08] dark:border-white/[0.06] px-2 overflow-hidden">
-                        <div
-                          aria-hidden="true"
-                          className="pointer-events-none absolute top-0 bottom-0 bg-[#FF1738]/12 border-x border-[#FF1738]"
-                          style={{
-                            left: `${startRatio * 100}%`,
-                            width: `${Math.max(4, (endRatio - startRatio) * 100)}%`,
-                          }}
-                        />
-                        {miniBars.map((amp, barIdx) => {
-                          const pos = (barIdx + 0.5) / miniBars.length;
-                          const inWindow = pos >= startRatio && pos <= endRatio;
-                          return (
-                            <div
-                              key={barIdx}
-                              className="relative z-10 flex-1 h-full flex items-center"
-                            >
-                              <div
-                                className={`w-full rounded-full ${
-                                  inWindow
-                                    ? "bg-[#111111]/80 dark:bg-white/80"
-                                    : "bg-black/15 dark:bg-white/15"
-                                }`}
-                                style={{ height: `${Math.round(amp * 80)}%` }}
-                              />
-                            </div>
-                          );
-                        })}
-                      </div>
-
-                      {song.sections && song.sections.length > 0 && (
-                        <div className="space-y-1.5">
-                          <p className="text-xs text-[#666666] dark:text-[#A1A1A1]">
-                            Jump to detected section:
-                          </p>
-                          <div className="flex flex-wrap gap-1.5">
-                            {song.sections.map((sec) => (
-                              <button
-                                key={sec.id}
-                                type="button"
-                                onClick={() =>
-                                  handleUpdateTrackWindow(
-                                    song.id,
-                                    sec.startSec,
-                                    Math.max(sec.startSec + 20, Math.min(songDur - 2, sec.endSec)),
-                                    sec.label
-                                  )
-                                }
-                                className={`px-2.5 min-h-[32px] rounded-lg text-xs font-medium border tabular-nums whitespace-nowrap transition-colors ${
-                                  Math.abs(sec.startSec - startSec) <= 3
-                                    ? "bg-[#FF1738] border-[#FF1738] text-white"
-                                    : "bg-white dark:bg-[#141414] border-black/[0.09] dark:border-white/[0.08] text-[#555555] dark:text-[#A1A1A1] hover:text-[#111111] dark:hover:text-white"
-                                }`}
-                              >
-                                {sec.label} ({formatTime(sec.startSec)}–{formatTime(sec.endSec)})
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div className="flex items-center gap-2.5">
-                          <span className="text-xs font-semibold text-[#666666] dark:text-[#A1A1A1] whitespace-nowrap">
-                            IN
-                          </span>
-                          <input
-                            type="range"
-                            min={0}
-                            max={Math.max(10, endSec - 14)}
-                            value={startSec}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              handleUpdateTrackWindow(song.id, v, Math.max(v + 14, endSec));
-                            }}
-                            className="flex-1 accent-[#FF1738] cursor-pointer"
-                          />
-                          <span className="text-xs font-semibold text-[#111111] dark:text-white tabular-nums whitespace-nowrap">
-                            {formatTime(startSec)}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2.5">
-                          <span className="text-xs font-semibold text-[#666666] dark:text-[#A1A1A1] whitespace-nowrap">
-                            OUT
-                          </span>
-                          <input
-                            type="range"
-                            min={startSec + 14}
-                            max={Math.max(startSec + 18, songDur)}
-                            value={endSec}
-                            onChange={(e) =>
-                              handleUpdateTrackWindow(song.id, startSec, Number(e.target.value))
-                            }
-                            className="flex-1 accent-[#FF1738] cursor-pointer"
-                          />
-                          <span className="text-xs font-semibold text-[#111111] dark:text-white tabular-nums whitespace-nowrap">
-                            {formatTime(endSec)}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  )}
                 </div>
               );
             })}
@@ -1732,7 +1642,7 @@ export function AiDjPage() {
         </section>
       )}
 
-      {/* NAUX-Inspired Live DJ Console */}
+      {/* Streamlined Live DJ Console */}
       {session && session.tracks.length > 0 && (
         <LiveDjConsole
           open={isLiveConsoleOpen}
@@ -1747,33 +1657,36 @@ export function AiDjPage() {
           mode={selectedMode}
           retroDecade={selectedMode === "Retro" ? retroDecade : undefined}
           selectedArtists={selectedArtists}
-          strictArtistsOnly={strictArtistsOnly}
           tracks={session.tracks}
           currentTrack={currentTrack}
           isPlaying={isPlaying}
           currentTime={currentTime}
           duration={duration}
-          isFullTrackOverride={isFullTrackOverride}
+          transitionIntensity={autoMixIntensity}
+          crossfadeMode={autoMixCrossfadeMode}
+          crossfadeSec={autoMixTransitionSec}
+          transitionProgress={transitionProgress}
+          transitionStage={transitionStage}
           lockedTrackIds={lockedSet}
-          transitionCues={transitionCues}
-          agentMessage={agentMessage}
-          limitationNotice={session.limitationNotice}
           isRegenerating={isRegenerating}
           isTransitionFading={isTransitionFading}
-          providerCapabilities={providerCapabilities}
+          onChangeTransitionIntensity={setAutoMixIntensity}
+          onChangeCrossfadeMode={setAutoMixCrossfadeMode}
+          onChangeCrossfadeSec={setAutoMixTransitionSec}
           onTogglePlay={togglePlay}
           onSeek={seek}
-          onPlayFullTrack={() => {
-            playCurrentTrackFull();
-            if (currentTrack) {
-              setAgentMessage(`Playing full track: "${currentTrack.title}".`);
-            }
-          }}
           onPlayTrackAtIndex={(idx) =>
             setDjQueueAndPlay(session.tracks, idx, {
               autoMix: true,
               playBestSection: true,
-              transitionDurationSec: session.transitionDurationSec || 4,
+              avoidTuneEnabled: true,
+              avoidStartingEnabled: true,
+              intensity: autoMixIntensity,
+              crossfadeMode: autoMixCrossfadeMode,
+              transitionDurationSec:
+                autoMixCrossfadeMode === "manual"
+                  ? autoMixTransitionSec
+                  : session.transitionDurationSec || 5,
             })
           }
           onSkipWithLearning={handleSkipWithLearning}
@@ -1783,7 +1696,6 @@ export function AiDjPage() {
           onToggleLock={handleToggleLock}
           onAddTrack={handleAddTrack}
           onRegenerateUpcoming={() => void handleRegenerateUpcoming()}
-          onUpdateTrackWindow={handleUpdateTrackWindow}
           onOpenFullPlayer={() => {
             setIsLiveConsoleOpen(false);
             setFullScreenOpen(true);

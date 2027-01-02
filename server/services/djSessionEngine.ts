@@ -27,7 +27,7 @@ import {
 import {
   analyzeBatchForDjQueue,
   buildFastMetadataAnalysis,
-  type StoredSongAnalysisRecord,
+  type DJTrackAnalysis,
 } from "./songStructureAnalyzer.ts";
 
 export interface SkippedTrackContext {
@@ -65,7 +65,11 @@ export interface DjSessionRequest {
   selectedArtists?: string[];
   strictArtistsOnly?: boolean;
   transitionPreset?: TransitionPreset;
+  transitionIntensity?: "smooth" | "balanced" | "energetic";
+  crossfadeDurationSec?: number | null;
   playBestSection?: boolean;
+  avoidTuneEnabled?: boolean;
+  avoidStartingEnabled?: boolean;
   currentTrack?: Partial<SongDTO>;
   excludeIds?: string[];
   excludeTitles?: string[];
@@ -93,8 +97,11 @@ export interface DjSessionResponse {
   artistDistribution?: Record<string, number>;
   limitationNotice?: string;
   transitionPreset: TransitionPreset;
+  transitionIntensity?: "smooth" | "balanced" | "energetic";
   transitionDurationSec: number;
   playBestSection: boolean;
+  avoidTuneEnabled: boolean;
+  avoidStartingEnabled: boolean;
   title: string;
   summary: string;
   energyArc: string;
@@ -768,7 +775,15 @@ async function generateDevotionalSession(req: DjSessionRequest): Promise<DjSessi
   const count = Math.min(Math.max(1, Number(req.trackCount) || 12), 24);
   const transitionPreset: TransitionPreset = req.transitionPreset || "normal";
   const transitionSec = getTransitionSeconds(transitionPreset);
-  const playBestSection = req.playBestSection !== false;
+  const avoidTuneEnabled =
+    typeof req.avoidTuneEnabled === "boolean"
+      ? req.avoidTuneEnabled
+      : req.playBestSection !== false;
+  const avoidStartingEnabled =
+    typeof req.avoidStartingEnabled === "boolean"
+      ? req.avoidStartingEnabled
+      : req.playBestSection !== false;
+  const playBestSection = avoidTuneEnabled || avoidStartingEnabled;
   const selectedArtists = (req.selectedArtists || []).map((s) => s.trim()).filter(Boolean);
   const selectedArtistSet = buildSelectedArtistSet(selectedArtists);
   const strictArtistsOnly = Boolean(req.strictArtistsOnly && selectedArtistSet.size > 0);
@@ -1007,20 +1022,26 @@ async function generateDevotionalSession(req: DjSessionRequest): Promise<DjSessi
     const item = rawPicked[i];
     const song = item.song;
     const analysis = analyses.get(song.id) || buildFastMetadataAnalysis(song);
-    const prevItem = i > 0 ? rawPicked[i - 1].song : null;
-    const prevAnalysis = prevItem ? analyses.get(prevItem.id) || buildFastMetadataAnalysis(prevItem) : null;
+    const prevSongEnriched = i > 0 ? tracks[i - 1] : null;
+    const prevAnalysis = prevSongEnriched
+      ? analyses.get(prevSongEnriched.id) || buildFastMetadataAnalysis(prevSongEnriched)
+      : null;
 
     const win = selectOptimalSectionWindow({
       song,
       analysis,
-      prevSong: prevItem,
+      prevSong: prevSongEnriched,
       prevAnalysis,
       mode: "Devotional",
       phaseLabel: phaseTarget.label,
       trackIndex: i,
       totalTracks: rawPicked.length,
       transitionPreset,
-      playBestSection: playBestSection && analysis.confidence !== "estimated_unverified",
+      transitionIntensity: req.transitionIntensity,
+      manualCrossfadeSec: req.crossfadeDurationSec ?? null,
+      playBestSection,
+      avoidTuneEnabled,
+      avoidStartingEnabled,
     });
 
     tracks.push({
@@ -1028,10 +1049,15 @@ async function generateDevotionalSession(req: DjSessionRequest): Promise<DjSessi
       bpm: analysis.bpm ?? undefined,
       estimatedTempoBpm: analysis.estimatedTempoBpm,
       bpmSource: analysis.bpmSource,
+      bpmConfidence: analysis.bpmConfidence,
+      tempoStability: analysis.tempoStability,
       musicalKey: analysis.musicalKey ?? undefined,
       camelotKey: analysis.camelotKey ?? undefined,
       energyScore: analysis.energyScore,
       danceabilityScore: analysis.danceabilityScore,
+      dynamicRangeScore: analysis.dynamicRangeScore,
+      percussionProfile: analysis.percussionProfile,
+      isLiveRecording: analysis.isLiveRecording,
       styleCluster: analysis.styleCluster,
       djPhase: phaseTarget.label,
       energyLabel: phaseTarget.energy === "medium" ? "Groove" : "Calm",
@@ -1043,11 +1069,22 @@ async function generateDevotionalSession(req: DjSessionRequest): Promise<DjSessi
       activeSectionLabel: win.activeSectionLabel,
       activeSectionType: win.activeSectionType,
       activeSectionConfidence: win.activeSectionConfidence,
+      activeSectionConfidenceScore: win.activeSectionConfidenceScore,
+      overallConfidenceScore: analysis.overallConfidenceScore,
+      analysisStatus: analysis.analysisStatus,
+      analysisProvenance: analysis.analysisProvenance,
+      waveformPeaks: analysis.waveformPeaks,
+      vocalActivityCurve: analysis.vocalActivityCurve,
+      beatGridSec: analysis.beatGridSec,
+      phraseBoundariesSec: analysis.phraseBoundariesSec,
       transitionType: win.transitionType,
       transitionDurationSec: win.transitionDurationSec,
+      transitionPlan: win.transitionPlan,
+      avoidSegments: win.avoidSegments,
       sections: analysis.sections,
       verifiedStructure: analysis.confidence !== "estimated_unverified",
       transitionNote: win.transitionNote,
+      aiReason: win.aiReason,
       agentMessage: item.isLocked
         ? `Locked devotional track preserved in ${phaseTarget.label}.`
         : i === 0
@@ -1066,8 +1103,11 @@ async function generateDevotionalSession(req: DjSessionRequest): Promise<DjSessi
     artistDistribution,
     limitationNotice,
     transitionPreset,
+    transitionIntensity: req.transitionIntensity,
     transitionDurationSec: transitionSec,
     playBestSection,
+    avoidTuneEnabled,
+    avoidStartingEnabled,
     title:
       selectedArtists.length > 0
         ? `Devotional · ${selectedArtists.slice(0, 2).join(" & ")}${selectedArtists.length > 2 ? ` +${selectedArtists.length - 2}` : ""}`
@@ -1103,7 +1143,15 @@ export async function generateDjSessionPlan(
 
   const transitionPreset: TransitionPreset = req.transitionPreset || "normal";
   const transitionDurationSec = getTransitionSeconds(transitionPreset);
-  const playBestSection = req.playBestSection !== false;
+  const avoidTuneEnabled =
+    typeof req.avoidTuneEnabled === "boolean"
+      ? req.avoidTuneEnabled
+      : req.playBestSection !== false;
+  const avoidStartingEnabled =
+    typeof req.avoidStartingEnabled === "boolean"
+      ? req.avoidStartingEnabled
+      : req.playBestSection !== false;
+  const playBestSection = avoidTuneEnabled || avoidStartingEnabled;
 
   const indexes = warmRecommendationIndexes();
   const count = Math.min(Math.max(1, Number(req.trackCount) || 12), 24);
@@ -1212,8 +1260,8 @@ export async function generateDjSessionPlan(
   };
 
   // Memoize fast metadata/cached analysis once per candidate during sequencing (< 10ms)
-  const fastAnalysisMap = new Map<string, StoredSongAnalysisRecord>();
-  const getFastAnalysis = (song: Partial<SongDTO>): StoredSongAnalysisRecord => {
+  const fastAnalysisMap = new Map<string, DJTrackAnalysis>();
+  const getFastAnalysis = (song: Partial<SongDTO>): DJTrackAnalysis => {
     const id = song.id || `tmp:${song.title || "x"}`;
     let hit = fastAnalysisMap.get(id);
     if (!hit) {
@@ -1296,7 +1344,7 @@ export async function generateDjSessionPlan(
   let prevProfile: TrackContextProfile | null = req.currentTrack?.title
     ? inferProfile(req.currentTrack)
     : null;
-  let prevAnalysis: StoredSongAnalysisRecord | null = req.currentTrack?.title
+  let prevAnalysis: DJTrackAnalysis | null = req.currentTrack?.title
     ? getFastAnalysis(req.currentTrack)
     : null;
   let lastPrimarySinger = prevProfile?.primarySinger || "";
@@ -1568,20 +1616,24 @@ export async function generateDjSessionPlan(
     const slot = pickedSlots[i];
     const song = slot.song;
     const analysis = analyses.get(song.id) || getFastAnalysis(song);
-    const prevItem = i > 0 ? pickedSlots[i - 1].song : null;
-    const prevAnal = prevItem ? analyses.get(prevItem.id) || getFastAnalysis(prevItem) : null;
+    const prevSongEnriched = i > 0 ? resultTracks[i - 1] : null;
+    const prevAnal = prevSongEnriched ? analyses.get(prevSongEnriched.id) || getFastAnalysis(prevSongEnriched) : null;
 
     const win = selectOptimalSectionWindow({
       song,
       analysis,
-      prevSong: prevItem,
+      prevSong: prevSongEnriched,
       prevAnalysis: prevAnal,
       mode: modeNorm,
       phaseLabel: slot.phase.label,
       trackIndex: i,
       totalTracks: pickedSlots.length,
       transitionPreset,
+      transitionIntensity: req.transitionIntensity,
+      manualCrossfadeSec: req.crossfadeDurationSec ?? null,
       playBestSection,
+      avoidTuneEnabled,
+      avoidStartingEnabled,
     });
 
     const agentMsg = slot.isLocked
@@ -1603,10 +1655,15 @@ export async function generateDjSessionPlan(
       bpm: analysis.bpm ?? undefined,
       estimatedTempoBpm: analysis.estimatedTempoBpm,
       bpmSource: analysis.bpmSource,
+      bpmConfidence: analysis.bpmConfidence,
+      tempoStability: analysis.tempoStability,
       musicalKey: analysis.musicalKey ?? undefined,
       camelotKey: analysis.camelotKey ?? undefined,
       energyScore: analysis.energyScore,
       danceabilityScore: analysis.danceabilityScore,
+      dynamicRangeScore: analysis.dynamicRangeScore,
+      percussionProfile: analysis.percussionProfile,
+      isLiveRecording: analysis.isLiveRecording,
       styleCluster: analysis.styleCluster,
       djPhase: slot.phase.label,
       energyLabel: energyLabelFromScore(analysis.energyScore) || toEnergyLabel(slot.profile.energyTier),
@@ -1618,12 +1675,23 @@ export async function generateDjSessionPlan(
       activeSectionLabel: win.activeSectionLabel,
       activeSectionType: win.activeSectionType,
       activeSectionConfidence: win.activeSectionConfidence,
+      activeSectionConfidenceScore: win.activeSectionConfidenceScore,
+      overallConfidenceScore: analysis.overallConfidenceScore,
+      analysisStatus: analysis.analysisStatus,
+      analysisProvenance: analysis.analysisProvenance,
+      waveformPeaks: analysis.waveformPeaks,
+      vocalActivityCurve: analysis.vocalActivityCurve,
+      beatGridSec: analysis.beatGridSec,
+      phraseBoundariesSec: analysis.phraseBoundariesSec,
       transitionType: win.transitionType,
       transitionDurationSec: win.transitionDurationSec,
+      transitionPlan: win.transitionPlan,
+      avoidSegments: win.avoidSegments,
       sections: analysis.sections,
       verifiedStructure: analysis.confidence !== "estimated_unverified",
       reason: `${slot.phase.label} · ${win.activeSectionLabel} · ${song.genre}`,
       transitionNote: win.transitionNote,
+      aiReason: win.aiReason,
       agentMessage: agentMsg,
     });
   }
@@ -1639,7 +1707,7 @@ export async function generateDjSessionPlan(
   const firstAgentMsg =
     limitationNotice ||
     resultTracks[0]?.agentMessage ||
-    `Prepared ${resultTracks.length} Auto-Mix tracks (${verifiedCount} lyric-verified structures) for ${modeNorm}.`;
+    `Prepared ${resultTracks.length} Auto-Mix tracks (${verifiedCount} verified structures) for ${modeNorm}.`;
 
   const artistTitleSuffix =
     selectedArtists.length > 0
@@ -1658,8 +1726,11 @@ export async function generateDjSessionPlan(
     artistDistribution,
     limitationNotice,
     transitionPreset,
+    transitionIntensity: req.transitionIntensity,
     transitionDurationSec,
     playBestSection,
+    avoidTuneEnabled,
+    avoidStartingEnabled,
     title: `${modeNorm} Mix${artistTitleSuffix}`,
     summary: moodPrompt
       ? `${resultTracks.length} Auto-Mix tracks sequenced for ${modeNorm}${artistTitleSuffix}: "${moodPrompt}".`
@@ -1672,4 +1743,106 @@ export async function generateDjSessionPlan(
     latencyMs: Math.max(1, Math.round((performance.now() - started) * 10) / 10),
     generatedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Rapidly recalculates playback ranges, entry/exit cues, Avoid Tune segments,
+ * and transition plans across an existing DJ queue whenever Avoid Tune / Avoid Starting
+ * toggles change, while strictly preserving any manual track overrides.
+ */
+export async function recalculateDjQueueRanges(params: {
+  tracks: SongDTO[];
+  mode: string;
+  phase?: string;
+  transitionPreset?: TransitionPreset;
+  transitionIntensity?: "smooth" | "balanced" | "energetic";
+  crossfadeDurationSec?: number | null;
+  avoidTuneEnabled: boolean;
+  avoidStartingEnabled: boolean;
+  manualOverrideIds?: string[];
+}): Promise<Array<Partial<SongDTO> & { id: string }>> {
+  const {
+    tracks,
+    mode,
+    phase = mode,
+    transitionPreset = "normal",
+    transitionIntensity,
+    crossfadeDurationSec = null,
+    avoidTuneEnabled,
+    avoidStartingEnabled,
+    manualOverrideIds = [],
+  } = params;
+
+  const manualSet = new Set(manualOverrideIds);
+  const analyses = await analyzeBatchForDjQueue(tracks, {
+    timeBudgetMs: 180,
+    maxLiveLookups: 2,
+    backgroundWarmRemaining: false,
+    allowAudioDecode: false,
+  });
+
+  const updates: Array<Partial<SongDTO> & { id: string }> = [];
+  const enrichedSoFar: SongDTO[] = [];
+
+  for (let i = 0; i < tracks.length; i += 1) {
+    const song = tracks[i];
+    const analysis = analyses.get(song.id) || buildFastMetadataAnalysis(song);
+    const prevSongEnriched = i > 0 ? enrichedSoFar[i - 1] : null;
+    const prevAnal = prevSongEnriched
+      ? analyses.get(prevSongEnriched.id) || buildFastMetadataAnalysis(prevSongEnriched)
+      : null;
+
+    const isManual =
+      manualSet.has(song.id) &&
+      typeof song.selectedStartSec === "number" &&
+      typeof song.selectedEndSec === "number";
+
+    const win = selectOptimalSectionWindow({
+      song,
+      analysis,
+      prevSong: prevSongEnriched,
+      prevAnalysis: prevAnal,
+      mode,
+      phaseLabel: song.djPhase || phase,
+      trackIndex: i,
+      totalTracks: tracks.length,
+      transitionPreset,
+      transitionIntensity,
+      manualCrossfadeSec: crossfadeDurationSec,
+      playBestSection: avoidTuneEnabled || avoidStartingEnabled,
+      avoidTuneEnabled,
+      avoidStartingEnabled,
+      manualOverride: isManual
+        ? {
+            startSec: song.selectedStartSec!,
+            endSec: song.selectedEndSec!,
+          }
+        : null,
+    });
+
+    const patch: Partial<SongDTO> & { id: string } = {
+      id: song.id,
+      selectedStartSec: win.selectedStartSec,
+      selectedEndSec: win.selectedEndSec,
+      recommendedDurationSec: win.recommendedDurationSec,
+      recommendedTransitionSec: win.selectedEndSec,
+      activeSectionLabel: win.activeSectionLabel,
+      activeSectionType: win.activeSectionType,
+      activeSectionConfidence: win.activeSectionConfidence,
+      activeSectionConfidenceScore: win.activeSectionConfidenceScore,
+      transitionType: win.transitionType,
+      transitionDurationSec: win.transitionDurationSec,
+      transitionPlan: win.transitionPlan,
+      avoidSegments: win.avoidSegments,
+      sections: analysis.sections,
+      verifiedStructure: analysis.confidence !== "estimated_unverified",
+      transitionNote: win.transitionNote,
+      aiReason: win.aiReason,
+    };
+
+    updates.push(patch);
+    enrichedSoFar.push({ ...song, ...patch });
+  }
+
+  return updates;
 }

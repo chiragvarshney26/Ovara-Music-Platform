@@ -45,22 +45,7 @@ export function DesktopPlayerBar() {
   const { showToast } = useToast();
 
   if (!currentTrack) {
-    return (
-      <div className="hidden lg:flex fixed bottom-0 left-0 right-0 z-50 h-[82px] px-6 items-center justify-between bg-white/95 dark:bg-[#0C0C0C]/95 backdrop-blur-md border-t border-black/[0.09] dark:border-white/[0.08]">
-        <div className="flex items-center gap-3 text-sm text-[#666666] dark:text-[#A1A1A1]">
-          <div className="w-11 h-11 rounded-xl bg-[#F0F0F0] dark:bg-[#191919] border border-black/[0.07] dark:border-white/[0.06]" />
-          <span>Select any track to begin playback</span>
-        </div>
-        <div className="flex items-center gap-5 text-[#999999] dark:text-[#A1A1A1]/40">
-          <SkipBack className="w-4 h-4" />
-          <div className="w-10 h-10 rounded-full bg-black/[0.06] dark:bg-white/[0.06] flex items-center justify-center">
-            <Play className="w-4 h-4 ml-0.5" />
-          </div>
-          <SkipForward className="w-4 h-4" />
-        </div>
-        <div className="w-44" />
-      </div>
-    );
+    return null;
   }
 
   const liked = isLiked(currentTrack.id);
