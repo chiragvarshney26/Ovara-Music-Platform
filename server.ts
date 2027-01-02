@@ -3032,6 +3032,12 @@ async function startServer() {
           setHeaders: (res, filePath) => {
             if (filePath.includes(`${path.sep}assets${path.sep}`)) {
               res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            } else if (filePath.endsWith("sw.js")) {
+              res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+              res.setHeader("Cache-Control", "no-cache");
+            } else if (filePath.endsWith("manifest.webmanifest")) {
+              res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+              res.setHeader("Cache-Control", "no-cache");
             } else if (filePath.endsWith("index.html")) {
               res.setHeader("Cache-Control", "no-cache");
             } else {

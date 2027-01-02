@@ -14,6 +14,7 @@ import {
   SHAKE_SENSITIVITY_PRESETS,
   type MotionPermissionState,
 } from "../../utils/shakeDetector";
+import { PWAInstallCard } from "../../components/pwa/PWAInstallButton";
 import type { ShakeSensitivity, ThemeMode } from "../../types/music";
 
 export function SettingsPage() {
@@ -490,6 +491,9 @@ export function SettingsPage() {
           )}
         </div>
       </section>
+
+      {/* Install as App */}
+      <PWAInstallCard />
 
       {/* Account & Sync */}
       <section className="rounded-2xl bg-white dark:bg-[#171717] border border-black/[0.09] dark:border-white/[0.10] p-6 space-y-4 shadow-[var(--ovara-shadow-soft)]">

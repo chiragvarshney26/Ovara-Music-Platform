@@ -186,6 +186,45 @@ const VOLUME_KEY = "ovara_volume";
 const EQ_KEY = "ovara_eq_settings";
 const PLAYER_STATE_KEY = "ovara_player_state_v1";
 
+const MEDIA_SESSION_ACTIONS: MediaSessionAction[] = [
+  "play",
+  "pause",
+  "previoustrack",
+  "nexttrack",
+  "seekto",
+  "seekbackward",
+  "seekforward",
+  "stop",
+];
+
+function resolveMediaArtworkUrl(rawUrl?: string): string {
+  if (!rawUrl) return "";
+  try {
+    if (/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith("data:")) return rawUrl;
+    if (typeof window !== "undefined" && window.location?.origin) {
+      return new URL(rawUrl, window.location.origin).href;
+    }
+  } catch {
+    // Ignore malformed artwork URLs
+  }
+  return rawUrl;
+}
+
+function inferArtworkMimeType(url: string): string {
+  const clean = url.toLowerCase().split("?")[0] || "";
+  if (clean.endsWith(".png")) return "image/png";
+  if (clean.endsWith(".webp")) return "image/webp";
+  if (clean.endsWith(".avif")) return "image/avif";
+  return "image/jpeg";
+}
+
+function isAutoplayBlockedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = "name" in err ? String((err as { name?: unknown }).name || "") : "";
+  const msg = "message" in err ? String((err as { message?: unknown }).message || "") : "";
+  return name === "NotAllowedError" || /notallowed|interact|autoplay/i.test(msg);
+}
+
 interface PersistedPlayerState {
   queue: Song[];
   currentIndex: number;
@@ -247,11 +286,11 @@ function readSavedEq(): EqSettings {
 }
 
 export function AudioPlayerProvider({ children }: { children: React.ReactNode }) {
-  // Primary HTML5 Audio element (CORS-enabled for real Web Audio EQ when server permits)
+  // Primary CORS-capable HTML5 Audio element (mounted persistently in DOM, used for Web Audio EQ when enabled)
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  // Fallback HTML5 Audio element without crossOrigin for audio CDNs lacking CORS headers
+  // Direct HTML5 Audio element without crossOrigin or AudioContext routing (native background playback pipeline)
   const directAudioRef = useRef<HTMLAudioElement | null>(null);
-  const usingFallbackAudioRef = useRef(false);
+  const usingFallbackAudioRef = useRef(true);
 
   const webAudioCtxRef = useRef<AudioContext | null>(null);
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
@@ -767,7 +806,8 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }, 1000);
 
     const handleVisibilityOrExit = () => {
-      if (typeof document !== "undefined" && document.hidden) {
+      if (typeof document === "undefined") return;
+      if (document.hidden) {
         const sess = activeSessionRef.current;
         if (sess && posTrackerRef.current?.active) {
           sess.playedInBackground = true;
@@ -778,6 +818,72 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           flushCloud: true,
         });
         flushActiveListeningSession(true, false);
+        return;
+      }
+
+      // Returning to foreground: resync UI & Media Session state from the authoritative engine
+      if (stateRef.current.eqSettings.enabled && webAudioCtxRef.current?.state === "suspended") {
+        void webAudioCtxRef.current.resume().catch(() => {});
+      }
+
+      const engine = activeEngineRef.current;
+      if (engine === "html5") {
+        const el = usingFallbackAudioRef.current ? directAudioRef.current : audioRef.current;
+        if (el && el.src) {
+          const liveTime = Number.isFinite(el.currentTime) && el.currentTime >= 0 ? el.currentTime : 0;
+          const liveDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+          const actuallyPlaying = !el.paused && !el.ended;
+          setCurrentTime(liveTime);
+          if (liveDur > 0) setDuration(liveDur);
+          if (!isPauseFadingRef.current) {
+            setIsPlaying(actuallyPlaying);
+            if (actuallyPlaying) {
+              setIsBuffering(el.readyState < 3);
+              setPlaybackStatus("playing");
+              playbackStatusRef.current = "playing";
+              samplePlaybackProgress({ allowCommit: false, resetToPos: liveTime, nextActive: true });
+            } else if (!recoveryInFlightRef.current && playbackStatusRef.current === "playing") {
+              setIsBuffering(false);
+              setPlaybackStatus("paused");
+              playbackStatusRef.current = "paused";
+            }
+          }
+          if ("mediaSession" in navigator) {
+            try {
+              navigator.mediaSession.playbackState = actuallyPlaying ? "playing" : "paused";
+            } catch {
+              // ignore
+            }
+          }
+          emitPlaybackClock(actuallyPlaying ? "timeupdate" : "pause", liveTime);
+        }
+      } else if (engine === "youtube") {
+        const ytTime = youtubePlayerAdapter.getCurrentTime();
+        const ytDur = youtubePlayerAdapter.getDuration();
+        const ytState = youtubePlayerAdapter.getPlayerState();
+        if (Number.isFinite(ytTime) && ytTime >= 0) {
+          setCurrentTime(ytTime);
+        }
+        if (Number.isFinite(ytDur) && ytDur > 0) {
+          setDuration(ytDur);
+        }
+        // YT.PlayerState: 1 = PLAYING, 2 = PAUSED, 3 = BUFFERING
+        if (!isPauseFadingRef.current) {
+          if (ytState === 1) {
+            setIsPlaying(true);
+            setIsBuffering(false);
+            setPlaybackStatus("playing");
+            playbackStatusRef.current = "playing";
+          } else if (ytState === 2 && !recoveryInFlightRef.current) {
+            setIsPlaying(false);
+            setIsBuffering(false);
+            setPlaybackStatus("paused");
+            playbackStatusRef.current = "paused";
+          } else if (ytState === 3) {
+            setIsBuffering(true);
+          }
+        }
+        emitPlaybackClock(ytState === 1 ? "timeupdate" : "pause", ytTime);
       }
     };
     const handlePageHide = () => {
@@ -797,7 +903,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       document.removeEventListener("visibilitychange", handleVisibilityOrExit);
       window.removeEventListener("pagehide", handlePageHide);
     };
-  }, [flushActiveListeningSession, samplePlaybackProgress]);
+  }, [emitPlaybackClock, flushActiveListeningSession, samplePlaybackProgress]);
 
   const subscribePlaybackClock = useCallback((listener: (ev: PlaybackClockEvent) => void) => {
     playbackClockListenersRef.current.add(listener);
@@ -991,17 +1097,106 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       mediaSourceRef.current = source;
       filtersRef.current = filters;
       syncWebAudioFilters(stateRef.current.eqSettings);
+
+      ctx.onstatechange = () => {
+        if (
+          ctx.state === "interrupted" ||
+          (ctx.state === "suspended" && stateRef.current.isPlaying && stateRef.current.eqSettings.enabled)
+        ) {
+          void ctx.resume().catch(() => {});
+        }
+      };
     }
 
-    if (webAudioCtxRef.current.state === "suspended") {
+    if (webAudioCtxRef.current.state === "suspended" || (webAudioCtxRef.current.state as string) === "interrupted") {
       void webAudioCtxRef.current.resume().catch(() => {});
     }
   }, [syncWebAudioFilters]);
 
+  const switchHtml5Pipeline = useCallback(
+    (useEqPipeline: boolean) => {
+      if (activeEngineRef.current !== "html5") return;
+      const corsAudio = audioRef.current;
+      const directAudio = directAudioRef.current;
+      if (!corsAudio || !directAudio) return;
+
+      const currentlyOnDirect = usingFallbackAudioRef.current;
+      if (useEqPipeline && !currentlyOnDirect) return;
+      if (!useEqPipeline && currentlyOnDirect) return;
+
+      const fromEl = currentlyOnDirect ? directAudio : corsAudio;
+      const toEl = useEqPipeline ? corsAudio : directAudio;
+      const src = fromEl.currentSrc || fromEl.src;
+      if (!src) return;
+
+      const wasPlaying = !fromEl.paused && !fromEl.ended;
+      const resumeTime = Number.isFinite(fromEl.currentTime) ? fromEl.currentTime : 0;
+      const targetVol = stateRef.current.isMuted ? 0 : stateRef.current.volume;
+
+      if (useEqPipeline) {
+        ensureWebAudioGraph();
+      }
+
+      fromEl.pause();
+      usingFallbackAudioRef.current = !useEqPipeline;
+      toEl.volume = targetVol;
+      if (toEl.src !== src) {
+        toEl.src = src;
+        toEl.load();
+      }
+      const applyPos = () => {
+        try {
+          if (resumeTime > 0.25) toEl.currentTime = resumeTime;
+        } catch {
+          // ignore seek race
+        }
+      };
+      if (toEl.readyState >= 1) {
+        applyPos();
+      } else {
+        toEl.addEventListener("loadedmetadata", applyPos, { once: true });
+      }
+      if (wasPlaying) {
+        void toEl.play().catch((err) => {
+          if (useEqPipeline && !isAutoplayBlockedError(err)) {
+            // Fall back transparently to direct native audio pipeline if CORS fails
+            usingFallbackAudioRef.current = true;
+            setStreamSupportsEq(false);
+            directAudio.src = src;
+            directAudio.volume = targetVol;
+            if (resumeTime > 0.25) {
+              directAudio.addEventListener(
+                "loadedmetadata",
+                () => {
+                  try {
+                    directAudio.currentTime = resumeTime;
+                  } catch {
+                    // ignore
+                  }
+                },
+                { once: true }
+              );
+            }
+            void directAudio.play().catch(() => {});
+          }
+        });
+      }
+    },
+    [ensureWebAudioGraph]
+  );
+
   useEffect(() => {
     localStorage.setItem(EQ_KEY, JSON.stringify(eqSettings));
     syncWebAudioFilters(eqSettings);
-  }, [eqSettings, syncWebAudioFilters]);
+    if (eqSettings.enabled) {
+      if (activeEngineRef.current === "html5" && streamSupportsEq) {
+        switchHtml5Pipeline(true);
+      }
+    } else if (activeEngineRef.current === "html5" && !usingFallbackAudioRef.current) {
+      // Return to native HTML5 pipeline without AudioContext for reliable mobile background audio
+      switchHtml5Pipeline(false);
+    }
+  }, [eqSettings, streamSupportsEq, switchHtml5Pipeline, syncWebAudioFilters]);
 
   // Persist playback queue, current index & timestamp cleanly across reloads/navigation
   const persistStateNow = useCallback((timeOverride?: number) => {
@@ -1043,6 +1238,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       if (fadeTimerRef.current) {
         window.clearInterval(fadeTimerRef.current);
         fadeTimerRef.current = null;
+      }
+      // Avoid timer-based volume ramps in background tabs (mobile browsers throttle setInterval).
+      if ((typeof document !== "undefined" && document.hidden) || durationMs <= 0) {
+        audio.volume = Math.max(0, Math.min(1, target));
+        return;
       }
       const start = audio.volume;
       const steps = 10;
@@ -1281,9 +1481,19 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       if (!corsAudio || !directAudio || reqId !== playRequestIdRef.current) return;
 
       youtubePlayerAdapter.stop();
-      directAudio.pause();
-      usingFallbackAudioRef.current = false;
-      setStreamSupportsEq(true);
+      // Only route HTML5 audio through Web Audio AudioContext when the user actively enables EQ.
+      // When EQ is disabled, use directAudio (native browser media pipeline) for reliable Android Chrome background playback.
+      const useEqPipeline = stateRef.current.eqSettings.enabled;
+      const canUseEq = !song.isPreviewOnly && song.playbackSource === "jamendo_stream";
+      if (useEqPipeline && canUseEq) {
+        directAudio.pause();
+        ensureWebAudioGraph();
+      } else {
+        corsAudio.pause();
+      }
+
+      usingFallbackAudioRef.current = !(useEqPipeline && canUseEq);
+      setStreamSupportsEq(canUseEq);
       setActiveEngine("html5");
       setDuration(song.duration > 0 ? song.duration : song.isPreviewOnly ? 30 : 0);
       if (!isPrewarmed) {
@@ -1291,17 +1501,20 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         setPlaybackStatus("loading");
       }
 
-      ensureWebAudioGraph();
-
       const targetVol = stateRef.current.isMuted ? 0 : stateRef.current.volume;
+      const isHidden = typeof document !== "undefined" && document.hidden;
       expectedStartSecRef.current = startSeconds;
 
       const beginPlay = (el: HTMLAudioElement, supportsEq: boolean) => {
-        usingFallbackAudioRef.current = !supportsEq;
+        usingFallbackAudioRef.current = el === directAudio;
         setStreamSupportsEq(supportsEq);
-        el.src = streamUrl;
-        el.load();
-        el.volume = 0;
+        if (el.src !== streamUrl) {
+          el.src = streamUrl;
+          el.load();
+        } else if (el.readyState === 0) {
+          el.load();
+        }
+        el.volume = isHidden ? targetVol : 0;
 
         const verifySeekAtStart = () => {
           if (startSeconds <= 0.5) return;
@@ -1327,7 +1540,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           .then(() => {
             if (reqId !== playRequestIdRef.current) return;
             verifySeekAtStart();
-            if (startSeconds > 0.5 && Math.abs((el.currentTime || 0) - startSeconds) > 1.6) {
+            if (isHidden) {
+              isSeekingRef.current = false;
+              hasEnteredCoreWindowRef.current = true;
+              el.volume = targetVol;
+            } else if (startSeconds > 0.5 && Math.abs((el.currentTime || 0) - startSeconds) > 1.6) {
               el.addEventListener(
                 "seeked",
                 () => {
@@ -1347,7 +1564,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
             setIsBuffering(false);
             setPlaybackStatus("playing");
             recordPlayed(song);
-            if (supportsEq && !song.isPreviewOnly) {
+            if (canUseEq && !isHidden) {
               void analyzeDirectAudioStream(song.id, streamUrl).then((measurement) => {
                 if (!measurement) return;
                 void aiDjService.saveTrackAudioAnalysis(measurement);
@@ -1372,10 +1589,19 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
               });
             }
           })
-          .catch(() => {
+          .catch((err: unknown) => {
             if (reqId !== playRequestIdRef.current) return;
-            // If CORS audio failed before playback started, transparently retry on non-CORS element
-            if (supportsEq && el === corsAudio) {
+            // Respect browser autoplay policies instead of triggering broken-stream recovery loops
+            if (isAutoplayBlockedError(err)) {
+              el.volume = targetVol;
+              setIsPlaying(false);
+              setIsBuffering(false);
+              setPlaybackStatus("paused");
+              showToast("Tap Play to resume audio playback.", "default");
+              return;
+            }
+            // If CORS audio failed before playback started, transparently retry on non-CORS direct element
+            if (el === corsAudio) {
               corsAudio.pause();
               corsAudio.removeAttribute("src");
               beginPlay(directAudio, false);
@@ -1395,7 +1621,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
           });
       };
 
-      beginPlay(corsAudio, true);
+      if (useEqPipeline && canUseEq) {
+        beginPlay(corsAudio, true);
+      } else {
+        beginPlay(directAudio, canUseEq);
+      }
     },
     [ensureWebAudioGraph, fadeToVolume, recordPlayed, setActiveEngine, showToast]
   );
@@ -1957,16 +2187,15 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     [getActiveHtml5Audio, loadAndPlayIndex, samplePlaybackProgress]
   );
 
-  // Attach persistent HTML5 Audio elements + official YouTube IFrame Player Adapter once
+  // Bind persistent app-level DOM <audio> elements + official YouTube IFrame Player Adapter once
   useEffect(() => {
-    const corsAudio = new Audio();
+    const corsAudio = audioRef.current;
+    const directAudio = directAudioRef.current;
+    if (!corsAudio || !directAudio) return;
+
     corsAudio.crossOrigin = "anonymous";
     corsAudio.preload = "auto";
-    audioRef.current = corsAudio;
-
-    const directAudio = new Audio();
     directAudio.preload = "auto";
-    directAudioRef.current = directAudio;
 
     const makeHandlers = (isFallbackEl: boolean) => ({
       handleTime: () => {
@@ -2169,6 +2398,15 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         setPlaybackStatus("failed");
         showToast("Audio unavailable for this track.", "error");
       },
+      handleStalled: () => {
+        if (activeEngineRef.current === "html5" && usingFallbackAudioRef.current === isFallbackEl) {
+          const el = isFallbackEl ? directAudio : corsAudio;
+          if (!el.paused && el.readyState < 3) {
+            setIsBuffering(true);
+            emitPlaybackClock("waiting", el.currentTime || 0);
+          }
+        }
+      },
     });
 
     const corsH = makeHandlers(false);
@@ -2180,6 +2418,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       el.addEventListener("seeked", h.handleSeeked);
       el.addEventListener("loadedmetadata", h.handleMeta);
       el.addEventListener("waiting", h.handleWaiting);
+      el.addEventListener("stalled", h.handleStalled);
       el.addEventListener("playing", h.handlePlaying);
       el.addEventListener("canplay", h.handleCanPlay);
       el.addEventListener("play", h.handlePlay);
@@ -2194,6 +2433,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       el.removeEventListener("seeked", h.handleSeeked);
       el.removeEventListener("loadedmetadata", h.handleMeta);
       el.removeEventListener("waiting", h.handleWaiting);
+      el.removeEventListener("stalled", h.handleStalled);
       el.removeEventListener("playing", h.handlePlaying);
       el.removeEventListener("canplay", h.handleCanPlay);
       el.removeEventListener("play", h.handlePlay);
@@ -2429,9 +2669,78 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     [currentTrack, loadAndPlayIndex, queue, togglePlay]
   );
 
+  const playNow = useCallback(() => {
+    const s = stateRef.current;
+    const active = s.queue[s.currentIndex];
+    if (!active) return;
+    if (s.eqSettings.enabled && webAudioCtxRef.current?.state === "suspended") {
+      void webAudioCtxRef.current.resume().catch(() => {});
+    }
+    clearResumeFade();
+    clearPauseFade(true);
+
+    if (activeEngineRef.current === "youtube") {
+      youtubePlayerAdapter.restoreAudioSettings();
+      youtubePlayerAdapter.play();
+      return;
+    }
+    const audio = getActiveHtml5Audio();
+    if (activeEngineRef.current === "html5" && audio && audio.src) {
+      audio.volume = s.isMuted ? 0 : s.volume;
+      void audio.play().catch((err: unknown) => {
+        if (isAutoplayBlockedError(err)) {
+          setIsPlaying(false);
+          setIsBuffering(false);
+          setPlaybackStatus("paused");
+        }
+      });
+      return;
+    }
+    void loadAndPlayIndex(s.queue, s.currentIndex, s.currentTime);
+  }, [clearPauseFade, clearResumeFade, getActiveHtml5Audio, loadAndPlayIndex]);
+
+  const pauseImmediate = useCallback(() => {
+    clearResumeFade();
+    clearPauseFade(true);
+    samplePlaybackProgress({
+      allowCommit: true,
+      flushLibrary: true,
+      flushCloud: true,
+      nextActive: false,
+    });
+    if (crossfadeDeckBRef.current) {
+      try {
+        crossfadeDeckBRef.current.pause();
+        crossfadeDeckBRef.current.volume = 0;
+      } catch {
+        // ignore
+      }
+      crossfadeDeckBRef.current = null;
+      crossfadeTrackIdRef.current = null;
+      setIsTransitionFading(false);
+      setTransitionStage("idle");
+      setTransitionProgress(0);
+    }
+    if (activeEngineRef.current === "youtube") {
+      youtubePlayerAdapter.pause();
+    } else {
+      const audio = getActiveHtml5Audio();
+      if (audio) audio.pause();
+    }
+    setIsPlaying(false);
+    if (!recoveryInFlightRef.current) {
+      setPlaybackStatus("paused");
+      playbackStatusRef.current = "paused";
+    }
+  }, [clearPauseFade, clearResumeFade, getActiveHtml5Audio, samplePlaybackProgress]);
+
   const pause = useCallback(() => {
+    if (typeof document !== "undefined" && document.hidden) {
+      pauseImmediate();
+      return;
+    }
     smoothPauseWithFade();
-  }, [smoothPauseWithFade]);
+  }, [pauseImmediate, smoothPauseWithFade]);
 
   const seek = useCallback(
     (seconds: number) => {
@@ -2710,11 +3019,19 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     setCurrentLyrics(null);
     setLyricsLoading(false);
 
-    // 9. Clear OS MediaSession metadata & controls if present
+    // 9. Clear OS MediaSession metadata, playbackState & action handlers
     try {
       if (typeof navigator !== "undefined" && "mediaSession" in navigator) {
-        navigator.mediaSession.metadata = null;
-        navigator.mediaSession.playbackState = "none";
+        const ms = navigator.mediaSession;
+        ms.metadata = null;
+        ms.playbackState = "none";
+        for (const action of MEDIA_SESSION_ACTIONS) {
+          try {
+            ms.setActionHandler(action, null);
+          } catch {
+            // ignore unsupported action
+          }
+        }
       }
     } catch {
       // ignore unsupported mediaSession
@@ -3085,7 +3402,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }
   }, [isGeneratingAiMix, recentlyPlayed, showToast]);
 
-  // Media Session API integration for OS media keys, lock screen & Bluetooth headsets
+  // Media Session API integration for OS media keys, Android Chrome notification & lock screen controls
   useEffect(() => {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
@@ -3097,46 +3414,93 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }
 
     if (typeof MediaMetadata !== "undefined") {
-      ms.metadata = new MediaMetadata({
-        title: currentTrack.title,
-        artist: currentTrack.artist,
-        album: currentTrack.album || "OVARA",
-        artwork: currentTrack.coverUrl
-          ? [
-              { src: currentTrack.coverUrl, sizes: "512x512", type: "image/jpeg" },
-              { src: currentTrack.coverUrl, sizes: "256x256", type: "image/jpeg" },
-            ]
-          : [],
-      });
+      const resolvedArt = resolveMediaArtworkUrl(currentTrack.coverUrl);
+      const fallbackIcon = resolveMediaArtworkUrl("/pwa-512x512.png");
+      const fallbackIcon192 = resolveMediaArtworkUrl("/pwa-192x192.png");
+      const artwork: MediaImage[] = [];
+
+      if (resolvedArt) {
+        const mime = inferArtworkMimeType(resolvedArt);
+        artwork.push(
+          { src: resolvedArt, sizes: "512x512", type: mime },
+          { src: resolvedArt, sizes: "256x256", type: mime },
+          { src: resolvedArt, sizes: "192x192", type: mime }
+        );
+      } else if (fallbackIcon) {
+        artwork.push(
+          { src: fallbackIcon, sizes: "512x512", type: "image/png" },
+          { src: fallbackIcon192, sizes: "192x192", type: "image/png" }
+        );
+      }
+
+      try {
+        ms.metadata = new MediaMetadata({
+          title: currentTrack.title || "OVARA Track",
+          artist: currentTrack.artist || "Unknown Artist",
+          album: currentTrack.album || "OVARA",
+          artwork,
+        });
+      } catch {
+        // Ignore MediaMetadata errors on partial implementations
+      }
     }
 
-    ms.playbackState = isPlaying ? "playing" : "paused";
+    try {
+      ms.playbackState = isPlaying ? "playing" : "paused";
+    } catch {
+      // Ignore read-only playbackState errors
+    }
   }, [currentTrack, isPlaying]);
+
+  const hasActiveTrack = Boolean(currentTrack);
 
   useEffect(() => {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    if (!hasActiveTrack) return;
     const ms = navigator.mediaSession;
-    try {
-      ms.setActionHandler("play", () => togglePlay());
-      ms.setActionHandler("pause", () => pause());
-      ms.setActionHandler("previoustrack", () => prevTrack());
-      ms.setActionHandler("nexttrack", () => nextTrack());
-      ms.setActionHandler("seekto", (details) => {
-        if (typeof details.seekTime === "number") seek(details.seekTime);
-      });
-      ms.setActionHandler("seekbackward", (details) => {
-        seek(Math.max(0, stateRef.current.currentTime - (details.seekOffset || 10)));
-      });
-      ms.setActionHandler("seekforward", (details) => {
-        const dur = stateRef.current.duration || 0;
-        const nextPos = stateRef.current.currentTime + (details.seekOffset || 10);
-        seek(dur > 0 ? Math.min(dur, nextPos) : nextPos);
-      });
-      ms.setActionHandler("stop", () => pause());
-    } catch {
-      // Some browsers reject specific optional MediaSession handlers
-    }
-  }, [nextTrack, pause, prevTrack, seek, togglePlay]);
+    const safeRegister = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Some browsers reject specific optional MediaSession handlers
+      }
+    };
+
+    safeRegister("play", () => playNow());
+    safeRegister("pause", () => pauseImmediate());
+    safeRegister("previoustrack", () => prevTrack());
+    safeRegister("nexttrack", () => nextTrack());
+    safeRegister("seekto", (details) => {
+      if (typeof details.seekTime !== "number" || !Number.isFinite(details.seekTime)) return;
+      const target = Math.max(0, details.seekTime);
+      const activeAudio = activeEngineRef.current === "html5" ? getActiveHtml5Audio() : null;
+      if (details.fastSeek && activeAudio && typeof activeAudio.fastSeek === "function") {
+        try {
+          activeAudio.fastSeek(target);
+          setCurrentTime(target);
+          emitPlaybackClock("seeked", target);
+          return;
+        } catch {
+          // Fall through to standard seek
+        }
+      }
+      seek(target);
+    });
+    safeRegister("seekbackward", (details) => {
+      const offset = typeof details.seekOffset === "number" && details.seekOffset > 0 ? details.seekOffset : 10;
+      seek(Math.max(0, stateRef.current.currentTime - offset));
+    });
+    safeRegister("seekforward", (details) => {
+      const offset = typeof details.seekOffset === "number" && details.seekOffset > 0 ? details.seekOffset : 10;
+      const dur = stateRef.current.duration || 0;
+      const nextPos = stateRef.current.currentTime + offset;
+      seek(dur > 0 ? Math.min(dur, nextPos) : nextPos);
+    });
+    safeRegister("stop", () => {
+      pauseImmediate();
+      seek(0);
+    });
+  }, [emitPlaybackClock, getActiveHtml5Audio, hasActiveTrack, nextTrack, pauseImmediate, playNow, prevTrack, seek]);
 
   useEffect(() => {
     if (
@@ -3146,17 +3510,23 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     ) {
       return;
     }
-    if (!currentTrack || duration <= 0) return;
+    if (!currentTrack || !Number.isFinite(duration) || duration <= 0) return;
+    if (!Number.isFinite(currentTime) || currentTime < 0) return;
     try {
+      const engineRate =
+        activeEngineRef.current === "html5"
+          ? getActiveHtml5Audio()?.playbackRate || 1
+          : youtubePlayerAdapter.getPlaybackRate();
+      const safeRate = Number.isFinite(engineRate) && engineRate > 0 ? engineRate : 1;
       navigator.mediaSession.setPositionState({
         duration,
-        playbackRate: 1,
+        playbackRate: safeRate,
         position: Math.max(0, Math.min(currentTime, duration)),
       });
     } catch {
       // Ignore transient seek states
     }
-  }, [currentTime, currentTrack, duration]);
+  }, [currentTime, currentTrack, duration, getActiveHtml5Audio]);
 
   // Auto-Mix Core Mix Window monitor, Deck B pre-bufferer, & dual-deck crossfade handoff
   useEffect(() => {
@@ -3522,7 +3892,8 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         }
       } else if (
         activeEngineRef.current === "html5" &&
-        nextSong?.playbackSource === "jamendo_stream"
+        nextSong?.playbackSource === "jamendo_stream" &&
+        !(typeof document !== "undefined" && document.hidden)
       ) {
         const activeAudio = getActiveHtml5Audio();
         if (activeAudio && activeAudio.src) {
@@ -3783,6 +4154,20 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       <AudioPlayerProgressContext.Provider value={progressContextValue}>
         {children}
       </AudioPlayerProgressContext.Provider>
+      {/* Persistent app-level HTML5 Audio elements (never recreated/destroyed on route changes) */}
+      <audio
+        ref={directAudioRef}
+        preload="auto"
+        aria-hidden="true"
+        className="hidden"
+      />
+      <audio
+        ref={audioRef}
+        crossOrigin="anonymous"
+        preload="auto"
+        aria-hidden="true"
+        className="hidden"
+      />
       {/* Single hidden official YouTube IFrame mount managed solely by OVARA's player controller */}
       <div
         ref={ytContainerRef}

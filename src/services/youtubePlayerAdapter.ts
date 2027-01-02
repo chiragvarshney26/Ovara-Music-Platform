@@ -483,7 +483,7 @@ export class YouTubePlayerAdapter {
         } catch {
           currentPrevVol = 0;
         }
-        if (currentPrevVol <= 8) {
+        if (currentPrevVol <= 8 || (typeof document !== "undefined" && document.hidden)) {
           try {
             prevPlayer.setVolume(0);
             prevPlayer.pauseVideo();
